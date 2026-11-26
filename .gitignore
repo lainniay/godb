@@ -1,0 +1,28 @@
+# Go build & test artifacts
+/godb
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Local database data files
+*.db
+*.wal
+*.log
+data/
+
+# IDE & editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
