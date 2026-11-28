@@ -748,3 +748,92 @@ func TestBTreeSplitRejectsDanglingLeafSuccessor(t *testing.T) {
 		t.Fatalf("new page remained after rollback: %v", err)
 	}
 }
+
+func TestReadBTreeSharedRootReturnsIndependentRows(t *testing.T) {
+	_, arena, tree := newTestBTree(t)
+	key := treeKey(1)
+	if err := tree.Add(key, []byte("row")); err != nil {
+		t.Fatal(err)
+	}
+	if err := arena.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := arena.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	reader := snapshotPageReader{
+		snapshot: snapshot,
+	}
+	view, err := openReadBTree(reader, tree.RootPageID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for entry, err := range view.Scan(nil, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry.Row[0]++
+	}
+	row, found, err := view.Find(key)
+	if err != nil || !found || string(row) != "row" {
+		t.Fatalf("scan modified cached root: %q, %v, %v", row, found, err)
+	}
+	row[0]++
+	row, found, err = view.find(key)
+	if err != nil || !found || string(row) != "row" {
+		t.Fatalf("Find modified cached root: %q, %v, %v", row, found, err)
+	}
+}
+
+func TestBTreeRootSplitRejectsDanglingChild(t *testing.T) {
+	_, arena, tree := newTestBTree(t)
+	leaf, err := arena.Alloc()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNode(leaf, &leafNode{
+		entries: []Entry{
+			{
+				Key: treeKey(1),
+				Row: make([]byte, leafCapacity-leafEntryOverhead),
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root := &internalNode{
+		firstChild: leaf.ID(),
+		entries:    make([]branchEntry, maxChildren-1),
+	}
+	for i := range root.entries {
+		root.entries[i] = branchEntry{
+			key:   treeKey(10 + i),
+			child: leaf.ID() + 2 + physical.PageID(i),
+		}
+	}
+	data := encodeNode(root)
+	if err := tree.root.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := arena.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Add(treeKey(2), nil); err == nil {
+		t.Fatal("root split reused a referenced child page")
+	}
+	got, err := tree.root.Read()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("root changed after rejected split: %v", err)
+	}
+	if err := arena.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []physical.PageID{leaf.ID() + 1, leaf.ID() + 2} {
+		if _, err := arena.Page(id); !errors.Is(err, dberr.ErrInvalidPage) {
+			t.Fatalf("page %d visible after rollback: %v", id, err)
+		}
+	}
+	assertTreeRow(t, tree, 2, nil, false)
+}

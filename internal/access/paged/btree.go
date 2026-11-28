@@ -54,6 +54,7 @@ type BTree struct {
 type readBTree struct {
 	reader   pageReader
 	rootPage readPage
+	rootNode node
 }
 
 type treeStep[P readPage] struct {
@@ -120,11 +121,22 @@ func CreateBTree(pages PageArena) (*BTree, error) {
 
 // OpenBTree 按同一数据库中保存的根页号打开树
 func OpenBTree(pages PageArena, rootID physical.PageID) (*BTree, error) {
-	root, _, err := readBTreeNode(pages.Page, rootID, keyBounds{})
+	t, err := openBTreeForEdit(pages, rootID)
 	if err != nil {
 		return nil, err
 	}
-	return newBTree(pages, root), nil
+	t.rootNode = nil
+	return t, nil
+}
+
+func openBTreeForEdit(pages PageArena, rootID physical.PageID) (*BTree, error) {
+	root, n, err := readBTreeNode(pages.Page, rootID, keyBounds{})
+	if err != nil {
+		return nil, err
+	}
+	t := newBTree(pages, root)
+	t.rootNode = n
+	return t, nil
 }
 
 func newBTree(pages PageArena, root physical.Page) *BTree {
@@ -141,13 +153,14 @@ func newBTree(pages PageArena, root physical.Page) *BTree {
 }
 
 func openReadBTree(pages pageReader, rootID physical.PageID) (*readBTree, error) {
-	root, _, err := readBTreeNode(pages.Page, rootID, keyBounds{})
+	root, n, err := readBTreeNode(pages.Page, rootID, keyBounds{})
 	if err != nil {
 		return nil, err
 	}
 	return &readBTree{
 		reader:   pages,
 		rootPage: root,
+		rootNode: n,
 	}, nil
 }
 
@@ -158,6 +171,11 @@ func (t *readBTree) RootPageID() physical.PageID {
 
 // Find 返回行数据的独立副本，键缺失时返回 (nil, false, nil)
 func (t *readBTree) Find(key TreeKey) ([]byte, bool, error) {
+	row, found, err := t.find(key)
+	return bytes.Clone(row), found, err
+}
+
+func (t *readBTree) find(key TreeKey) ([]byte, bool, error) {
 	_, leaf, err := t.locate(key)
 	if err != nil {
 		return nil, false, err
@@ -166,7 +184,7 @@ func (t *readBTree) Find(key TreeKey) ([]byte, bool, error) {
 	if !found {
 		return nil, false, nil
 	}
-	return bytes.Clone(leaf.entries[i].Row), true, nil
+	return leaf.entries[i].Row, true, nil
 }
 
 func (n *leafNode) position(key TreeKey) (int, bool) {
@@ -176,22 +194,27 @@ func (n *leafNode) position(key TreeKey) (int, bool) {
 }
 
 func (t *readBTree) locate(key TreeKey) (readPage, *leafNode, error) {
-	return locateBTree(t.rootPage, t.reader.Page, key, nil)
+	return locateBTree(t.rootPage, t.rootNode, t.reader.Page, key, nil)
 }
 
 func (t *BTree) locate(key TreeKey) ([]treeStep[physical.Page], physical.Page, *leafNode, error) {
 	var path []treeStep[physical.Page]
-	page, leaf, err := locateBTree(t.root, t.pages.Page, key, &path)
+	rootNode := t.rootNode
+	t.rootNode = nil
+	page, leaf, err := locateBTree(t.root, rootNode, t.pages.Page, key, &path)
 	return path, page, leaf, err
 }
 
-func locateBTree[P readPage](page P, getPage func(physical.PageID) (P, error), key TreeKey, path *[]treeStep[P]) (P, *leafNode, error) {
+func locateBTree[P readPage](page P, n node, getPage func(physical.PageID) (P, error), key TreeKey, path *[]treeStep[P]) (P, *leafNode, error) {
 	var bounds keyBounds
-	for {
-		n, err := readPageNode(page, bounds)
+	var err error
+	if n == nil {
+		n, err = readPageNode(page, bounds)
 		if err != nil {
 			return page, nil, err
 		}
+	}
+	for {
 		switch n := n.(type) {
 		case *leafNode:
 			return page, n, nil
@@ -215,6 +238,10 @@ func locateBTree[P readPage](page P, getPage func(physical.PageID) (P, error), k
 			}
 		default:
 			panic("unknown node type")
+		}
+		n, err = readPageNode(page, bounds)
+		if err != nil {
+			return page, nil, err
 		}
 	}
 }
@@ -290,24 +317,52 @@ func (t *BTree) Update(key TreeKey, row []byte) error {
 	return t.update(key, row)
 }
 
-func (t *BTree) update(key TreeKey, row []byte) error {
+type recordLocation struct {
+	path []treeStep[physical.Page]
+	page physical.Page
+	leaf *leafNode
+	slot int
+}
+
+func (loc recordLocation) row() []byte {
+	return loc.leaf.entries[loc.slot].Row
+}
+
+func (t *BTree) locateRecord(key TreeKey) (recordLocation, error) {
 	path, page, leaf, err := t.locate(key)
+	if err != nil {
+		return recordLocation{}, err
+	}
+	slot, found := leaf.position(key)
+	if !found {
+		return recordLocation{}, dberr.ErrRowNotFound
+	}
+	return recordLocation{
+		path: path,
+		page: page,
+		leaf: leaf,
+		slot: slot,
+	}, nil
+}
+
+func (t *BTree) update(key TreeKey, row []byte) error {
+	loc, err := t.locateRecord(key)
 	if err != nil {
 		return err
 	}
-	i, found := leaf.position(key)
-	if !found {
-		return dberr.ErrRowNotFound
-	}
-	oldSize := len(leaf.entries[i].Row)
-	leaf.entries[i].Row = row
+	return t.updateAt(loc, row)
+}
+
+func (t *BTree) updateAt(loc recordLocation, row []byte) error {
+	oldSize := len(loc.row())
+	loc.leaf.entries[loc.slot].Row = row
 	switch {
 	case len(row) > oldSize:
-		return t.finishGrowth(path, page, leaf)
+		return t.finishGrowth(loc.path, loc.page, loc.leaf)
 	case len(row) < oldSize:
-		return t.finishShrink(path, page, leaf)
+		return t.finishShrink(loc.path, loc.page, loc.leaf)
 	default:
-		return writeNode(page, leaf)
+		return writeNode(loc.page, loc.leaf)
 	}
 }
 
@@ -404,16 +459,16 @@ func leafSplitIndex(entries []Entry) int {
 
 // Delete 在当前批次删除一行，键缺失时返回 ErrRowNotFound
 func (t *BTree) Delete(key TreeKey) error {
-	path, page, leaf, err := t.locate(key)
+	loc, err := t.locateRecord(key)
 	if err != nil {
 		return err
 	}
-	i, found := leaf.position(key)
-	if !found {
-		return dberr.ErrRowNotFound
-	}
-	leaf.entries = slices.Delete(leaf.entries, i, i+1)
-	return t.finishShrink(path, page, leaf)
+	return t.deleteAt(loc)
+}
+
+func (t *BTree) deleteAt(loc recordLocation) error {
+	loc.leaf.entries = slices.Delete(loc.leaf.entries, loc.slot, loc.slot+1)
+	return t.finishShrink(loc.path, loc.page, loc.leaf)
 }
 
 func (t *BTree) finishShrink(path []treeStep[physical.Page], page physical.Page, n node) error {
@@ -516,6 +571,21 @@ type Entry struct {
 // Scan 按键升序遍历 [lower, upper)，nil 表示该端无界，首次读页出错时返回错误并结束遍历
 // 边界取调用时的值，扫描期间应保持页视图有效，并避免修改扫描中的可写树
 func (t *readBTree) Scan(lower, upper *TreeKey) iter.Seq2[Entry, error] {
+	entries := t.scan(lower, upper)
+	if _, shared := t.rootNode.(*leafNode); !shared {
+		return entries
+	}
+	return func(yield func(Entry, error) bool) {
+		for entry, err := range entries {
+			entry.Row = bytes.Clone(entry.Row)
+			if !yield(entry, err) {
+				return
+			}
+		}
+	}
+}
+
+func (t *readBTree) scan(lower, upper *TreeKey) iter.Seq2[Entry, error] {
 	var start, end TreeKey
 	if lower != nil {
 		start = *lower
@@ -572,14 +642,18 @@ func (t *readBTree) Scan(lower, upper *TreeKey) iter.Seq2[Entry, error] {
 
 // Drop 在当前 Arena 批次释放整棵树，包含根页；中途失败时调用方须回滚该批次
 func (t *BTree) Drop() error {
-	var bounds keyBounds
-	return t.dropSubtree(t.root, bounds)
+	rootNode := t.rootNode
+	t.rootNode = nil
+	return t.dropSubtree(t.root, keyBounds{}, rootNode)
 }
 
-func (t *BTree) dropSubtree(page physical.Page, bounds keyBounds) error {
-	n, err := readPageNode(page, bounds)
-	if err != nil {
-		return err
+func (t *BTree) dropSubtree(page physical.Page, bounds keyBounds, n node) error {
+	if n == nil {
+		var err error
+		n, err = readPageNode(page, bounds)
+		if err != nil {
+			return err
+		}
 	}
 	if branch, ok := n.(*internalNode); ok {
 		step := treeStep[physical.Page]{
@@ -591,7 +665,7 @@ func (t *BTree) dropSubtree(page physical.Page, bounds keyBounds) error {
 			if err != nil {
 				return err
 			}
-			if err := t.dropSubtree(child, step.childBounds(i)); err != nil {
+			if err := t.dropSubtree(child, step.childBounds(i), nil); err != nil {
 				return err
 			}
 		}

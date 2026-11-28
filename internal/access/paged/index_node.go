@@ -353,16 +353,16 @@ func decodeIndexNode(id physical.PageID, page []byte) (indexNode, error) {
 		if flags != 0 || count == 0 || count > indexInternalCapacity/(pageIDSize+indexKeyLengthSize+1) {
 			return nil, errors.New("invalid index internal header")
 		}
-		seen := make(map[physical.PageID]bool, count+2)
-		seen[id] = true
+		seen := make(map[physical.PageID]struct{}, count+2)
+		seen[id] = struct{}{}
 		n := &indexInternalNode{
 			firstChild: ref,
 			entries:    make([]indexBranchEntry, count),
 		}
-		if seen[ref] {
+		if ref == id {
 			return nil, fmt.Errorf("invalid index child reference %d", ref)
 		}
-		seen[ref] = true
+		seen[ref] = struct{}{}
 		for i := range n.entries {
 			key, err := readIndexNodeKey(&body, previous)
 			if err != nil {
@@ -373,10 +373,10 @@ func decodeIndexNode(id physical.PageID, page []byte) (indexNode, error) {
 				return nil, err
 			}
 			childID := physical.PageID(child)
-			if seen[childID] {
+			if _, duplicate := seen[childID]; duplicate {
 				return nil, fmt.Errorf("invalid index child reference %d", childID)
 			}
-			seen[childID] = true
+			seen[childID] = struct{}{}
 			n.entries[i] = indexBranchEntry{
 				key:   key,
 				child: childID,
