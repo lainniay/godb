@@ -25,23 +25,42 @@ func (p Page) ID() PageID {
 
 // Read 返回整页内容的独立副本，包含当前 Arena 中尚未提交的写入
 func (p Page) Read() ([]byte, error) {
+	if p.arena == nil {
+		return nil, dberr.ErrInvalidPage
+	}
+	a := p.arena
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
-	data := make([]byte, p.arena.pageSize)
-	if pending, ok := p.arena.pending[p.id]; ok {
-		copy(data, pending)
+	if pending, ok := a.pending[p.id]; ok {
+		return a.fullPage(pending), nil
+	}
+	if data, ok := a.pool.get(p.id); ok {
 		return data, nil
 	}
-	offset := headerSize + int64(p.id)*int64(p.arena.pageSize)
-	if _, err := p.arena.file.ReadAt(data, offset); err != nil {
+	a.wal.mu.RLock()
+	defer a.wal.mu.RUnlock()
+	data := make([]byte, a.pageSize)
+	file, offset := a.file, pageOffset(p.id, a.pageSize)
+	if walOffset, ok := a.wal.committed.index[p.id]; ok {
+		file, offset = a.wal.file, walOffset
+	}
+	if _, err := file.ReadAt(data, offset); err != nil {
 		return nil, err
 	}
+	a.pool.put(p.id, data)
 	return data, nil
 }
 
 // Write 替换当前页的待提交内容，短数据在页尾补零，超长写入返回错误
 func (p Page) Write(data []byte) error {
+	if p.arena == nil {
+		return dberr.ErrInvalidPage
+	}
+	p.arena.mu.Lock()
+	defer p.arena.mu.Unlock()
 	if err := p.validate(); err != nil {
 		return err
 	}
@@ -54,17 +73,22 @@ func (p Page) Write(data []byte) error {
 
 // Free 回收指定页，空间在本批次即可复用；回滚恢复此前已提交的页和句柄
 func (p Page) Free() error {
+	if p.arena == nil {
+		return dberr.ErrInvalidPage
+	}
+	p.arena.mu.Lock()
+	defer p.arena.mu.Unlock()
 	if err := p.validate(); err != nil {
 		return err
 	}
 	a := p.arena
 	a.remember(p.id)
-	a.free[p.id] = true
+	a.free[p.id] = struct{}{}
 	delete(a.generations, p.id)
 	a.pending[p.id] = nil
 	for a.pageCount > 0 {
 		tail := PageID(a.pageCount - 1)
-		if !a.free[tail] {
+		if !a.free.contains(tail) {
 			break
 		}
 		a.remember(tail)
@@ -76,13 +100,10 @@ func (p Page) Free() error {
 }
 
 func (p Page) validate() error {
-	if p.arena == nil {
-		return dberr.ErrInvalidPage
-	}
-	if p.arena.file == nil {
+	if p.arena.closed {
 		return dberr.ErrArenaClosed
 	}
-	if uint64(p.id) >= p.arena.pageCount || p.arena.free[p.id] || p.generation != p.arena.generations[p.id] {
+	if uint64(p.id) >= p.arena.pageCount || p.arena.free.contains(p.id) || p.generation != p.arena.generations[p.id] {
 		return dberr.ErrInvalidPage
 	}
 	return nil

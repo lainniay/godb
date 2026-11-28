@@ -79,8 +79,7 @@ func TestPageAllocationAndWrites(t *testing.T) {
 
 func TestExistingPagesAndUncommittedChanges(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "existing.db")
-	header := encodeHeader(4, 0)
-	original := append(header[:], "leftlast"...)
+	original := arenaFixture(4, 2, 0, []byte("leftlast"))
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -120,8 +119,7 @@ func TestExistingPagesAndUncommittedChanges(t *testing.T) {
 
 func TestOpenRejectsPartialPage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "partial.db")
-	header := encodeHeader(4, 0)
-	if err := os.WriteFile(path, append(header[:], 1), 0o600); err != nil {
+	if err := os.WriteFile(path, arenaFixture(4, 1, 0, []byte{1}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if arena, err := Open(path); err == nil {
