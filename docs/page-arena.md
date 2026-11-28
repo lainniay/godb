@@ -1,65 +1,62 @@
 # Physical Layer 的 Page Arena 设计
 
-GoDB 采用单主文件、定长页布局。一个 `Arena` 管理一个打开的数据库文件，Access Layer 通过 `Page` 句柄读写其中的一页。文件头在创建时写入磁盘。页的分配、修改和回收暂存在当前 Arena 中，调用 `Commit()` 后整批持久化，直接关闭会丢弃尚未提交的变更。
-
-## 页的所有权与分层
-
-`Arena` 拥有文件句柄、页大小、当前可见页数和本轮修改。复制一个 `Page` 仍然引用同一页，调用 `Read()` 才会得到一份独立的页内容副本。本轮新页的分配被撤销时，原句柄及其副本一起失效。页号在所属文件内有意义，文件偏移由 Physical Layer 计算。
-
-以 B+ Tree 叶节点分裂为例：Access Layer 决定哪个节点需要分裂、哪些键移入右叶、父节点如何引用新页。它向 Arena 申请页，再将编码好的节点内容写入各个 Page。Physical Layer 只处理页号与字节，表名、索引键和节点格式都由 Access Layer 解释。当前按单会话串行使用 Arena。[总体架构](./architecture.md) · [开发约束](./development.md)
+`Arena` 管理主文件、WAL 和当前待提交批次。Access Layer 通过 `Page` 句柄读写定长页，页号从 0 开始。逻辑表、索引和节点格式由 Access Layer 解释。一个 Arena 同时维护一份未提交批次。文件使用排他锁，符号链接解析到目标路径，主文件与对应的 WAL 须成对保管。硬链接别名会产生不同的 WAL 路径，因此主文件只允许一个硬链接。Arena 在创建 WAL 和执行 Checkpoint 时检查主文件路径，打开期间应保留该路径及对应文件。[Arena 实现](../internal/physical/arena.go)
 
 ## 主文件布局
 
-文件以一个 24 字节的头部开头，数据页紧随其后。数值字段使用大端字节序。[文件头实现](../internal/physical/layout.go)
+文件头版本固定为 1。头部为 128 字节，包含偏移 0 和 64 处的两个 64 字节 Superblock 槽。各字段采用大端序。[布局实现](../internal/physical/layout.go)
 
-| 字节偏移 | 编码 | 含义 |
+| 槽内偏移 | 类型 | 含义 |
 | --- | --- | --- |
-| 0–3 | 4 个 ASCII 字节 | 固定标识 `GODB` |
-| 4–7 | `uint32` | 文件格式版本，固定为 `1` |
-| 8–15 | `uint64` | 单页字节数，由建库方指定，须能表示为本机的正 `int` |
-| 16–23 | `uint64` | 空闲页数量 `freeCount` |
+| 0–3 | ASCII | `GODB` |
+| 4–7 | uint32 | 版本 1 |
+| 8–15 | uint64 | 页大小 |
+| 16–23 | uint64 | 数据页数 |
+| 24–31 | uint64 | 空闲页数 |
+| 32–39 | uint64 | 已刷入主文件的 Checkpoint LSN |
+| 40–47 | uint64 | 槽位 generation |
+| 48–59 | 12 字节 | 保留 |
+| 60–63 | uint32 | 前 60 字节的 IEEE CRC32 |
 
-页号从 0 开始，第 `id` 页的起始偏移为 `24 + id × pageSize`。页大小为 4096 字节时，前两页的起始偏移分别为 24 和 4120。
+页 `id` 从偏移 `128 + id × pageSize` 开始。数据区末尾按页号升序保存空闲页号，每个占 8 字节，适用于包括 4 字节页在内的所有合法页大小。开库选择校验通过且 generation 最大的槽。Checkpoint 同步数据和空闲目录后才写入较旧的槽并再次同步。磁盘槽代际在刷盘成功后推进，已完成的 Checkpoint LSN 在 WAL 轮转后更新，轮转失败重试时继续交替使用槽位。正常关闭和恢复完成时，将最终状态同步到两个槽再清理 WAL。
 
-数据区之后按页号升序存储 `freeCount` 个大端 `uint64`，每项占 8 字节。空闲页数量为 0 时，文件在数据区末尾结束。开库按 `(文件长度 − 24 − 8 × freeCount) / pageSize` 计算数据区的页数。目录超出文件长度、数据区长度不满整页、空闲页数超过数据区页数、页号重复或越界时，开库返回错误。
+## 缓存与 WAL
 
-## 已实现的接口
+`Page.Read()` 依次查询待提交页、Buffer Pool、`walIndex` 指向的 WAL 镜像和主文件，返回整页的独立副本。Buffer Pool 以页号按位分片，每个分片维护独立 LRU 和锁。驱逐只丢弃缓存副本。已提交且尚未刷盘的页仍可从 WAL 读取。[Page 实现](../internal/physical/page.go) · [缓存实现](../internal/physical/buffer_pool.go)
 
-| 调用 | 行为 |
+`Commit()` 向 `<path>-wal` 追加一个整批提交帧并同步。成功后公布该批次的页数、空闲页变化和页镜像偏移。短页写入在镜像中补零。空批次和 `Rollback()` 无需写 WAL。回滚恢复原来已提交页的句柄，本批次分配的句柄永久失效。WAL 追加失败时同步截断回原位置后可重试。若无法确认截断持久化，或同步提交帧失败，Arena 关闭并返回 `ErrCommitUncertain`，重新打开时由 WAL 决定可恢复的结果。
+
+| WAL 区段 | 字段顺序 |
 | --- | --- |
-| `physical.Create(path, pageSize)` | `pageSize` 的类型为 `uint64`，有效范围为 1 到 `math.MaxInt`。校验通过后排他创建文件并同步文件头。路径已存在时返回错误，保留原文件。 |
-| `physical.Open(path)` | 以读写方式打开已有文件，校验标识、版本、页大小和数据区长度。 |
-| `arena.PageSize()` | 返回文件头记录的每页字节数。 |
-| `arena.Alloc()` | 优先复用空闲页号，空闲页用尽时追加一页，返回初始内容全零的 `Page`。此时主文件长度保持不变。 |
-| `page.Free()` | 回收指定页。当前批次立即可复用该页号，连续的尾部空闲页在提交时从文件截去。重复释放或使用已被复用的旧句柄返回 `dberr.ErrInvalidPage`。 |
-| `page.ID()` | 返回文件内的页号（`PageID`，底层类型为 `uint64`）。第 0 页是有效页。 |
-| `arena.Page(id)` | 按页号取得当前可见页的句柄，包括本轮新分配的页。空闲页号或越界页号返回 `dberr.ErrInvalidPage`，Arena 已关闭时返回 `dberr.ErrArenaClosed`。 |
-| `page.Read()` | 优先读取本轮暂存的页，否则按偏移从文件读取。返回长度为 `pageSize` 的独立副本。 |
-| `page.Write(data)` | 用输入的副本替换整页。输入较短时尾部补零，超过页大小时返回错误并保留原内容。 |
-| `arena.Commit()` | 提交当前 Arena 暂存的分配、回收和页修改。返回 `nil` 表示整批变更已持久化，仍存活的页句柄可以继续读写。 |
-| `arena.Rollback()` | 丢弃本轮页修改、新分配和回收，恢复到最近提交或打开时的状态。Arena 保持打开。没有待撤销变更时返回 `nil`，关闭后返回 `dberr.ErrArenaClosed`。 |
-| `arena.Close()` | 丢弃尚未提交的分配、写入和回收并关闭文件，可以重复调用。此前取得的页句柄随之失效。 |
+| 头部 | `GWAL`、版本 1、页大小、基线 LSN、基线页数、基线空闲页数、升序空闲页号、CRC32 |
+| 提交帧 | 帧总长、LSN、提交后的页数、从空闲集合移除数、加入数、页镜像数、两组空闲页号、各整页镜像、CRC32 |
 
-例如，页大小为 4 字节时，先写入 `ABCD`，再向同一页写入 `XY`，读回的四个字节是 `58 59 00 00`（十六进制）。修改读回的切片不会改变页内容。Arena 的 `pending` 映射保存本轮分配、写入或待清零的页，已有磁盘页可以按需直接读取。[Arena 实现](../internal/physical/arena.go) · [Page 实现](../internal/physical/page.go)
+提交帧总长包含自身的长度字段和尾部 CRC32。帧中的三项计数各占 4 字节，页号、页数、长度和 LSN 各占 8 字节。每个镜像包含页号及固定页大小的内容。头部与帧分别校验 CRC32。创建或轮转先同步 `<path>-wal.next`，再以同目录重命名和目录同步发布 WAL。[WAL 实现](../internal/physical/wal.go)
 
-## 原子提交与重开
+重开时，若有 WAL，则从基线重放 LSN 连续的完整帧，丢弃可识别的未完成尾帧。WAL 基线必须能与所选 Superblock 衔接，恢复后的 LSN 必须至少到达该槽记录的 Checkpoint LSN。刷盘中断时保留的 WAL 可以重建空闲目录并重写被部分覆盖的页。活跃页缺少 WAL 镜像时，主文件必须完整覆盖该页，否则打开报错。若较新的已同步槽损坏且仅剩的 WAL 基线超过旧槽 LSN，打开同样报错。CRC32 用于检测损坏，无法保证修复任意介质损坏。
 
-Access Layer 决定何时提交。例如，一次 B+ Tree 分裂可以先写入左右叶页和父节点，再调用一次 `arena.Commit()`。调用方用这次方法调用请求提交当前的 `pending` 集合，通过返回的 `error` 接收提交结果。[Data Access 事务契约](./data-access.md)
+## Checkpoint 与选项
 
-Arena 在主文件所在目录生成完整的新文件，写入文件头、保留的旧页和本次提交的新内容。同步新文件后，Arena 通过原子重命名替换主文件，再同步父目录。只有父目录同步成功才返回提交成功。这依赖文件系统支持同目录原子替换和目录同步，每次非空提交都需要为完整的新版本准备临时磁盘空间。
+后台 Checkpointer 接收 WAL 阈值、定时、同步请求和停止信号。它在 WAL 锁下复制已提交的页偏移和空闲集合，释放锁后按页号升序读取快照版本并刷主文件。并发提交继续向当前 WAL 追加。轮转保留快照之后的帧并调整内存偏移，批量复制在锁外进行，最终尾部和轮转发布在 WAL 锁内串行完成。[Checkpoint 实现](../internal/physical/checkpoint.go)
 
-重开时直接读取主文件。提交过程中崩溃，主文件只会指向完整的旧版本或新版本。重命名前中断可能留下临时文件，`Open` 会忽略它。重命名前遇到写入错误时，本轮修改保留在 Arena 中，可重试提交。若系统在重命名时报告 I/O 错误，或重命名成功后目录同步失败，`Commit` 返回可由 `errors.Is(err, dberr.ErrCommitUncertain)` 识别的错误，并关闭 Arena。调用方应重新打开主文件检查状态。
+前台按 Arena 批次锁、WAL 锁、缓存分片锁的顺序获取所需锁。Checkpointer 只使用 WAL 锁，主文件刷盘期间不持有这些锁。关闭丢弃待提交批次，等待最终 Checkpoint 并释放文件。刷盘失败时保留 WAL 供下次恢复。
 
-通过符号链接打开数据库会更新其目标路径。若同一个文件有多个硬链接，只有 Arena 打开的路径切换到新版本，其他硬链接仍指向旧文件。
+`Create` / `Open` 按默认配置启动。通过 `CreateWithOptions` / `OpenWithOptions` 可以调整以下参数。数值选项以 0 表示默认值，负值返回 `os.ErrInvalid`。
 
-运行中的事务需要撤销时，Access Layer 调用一次 `arena.Rollback()` 即可丢弃整批内存变更。已提交页的句柄立刻读到上次提交的内容。下一批分配可以复用撤销的页号，此前失效的句柄无法访问新页。崩溃重开时直接使用主文件，无需调用 `Rollback()`。
+| 选项 | 默认值与含义 |
+| --- | --- |
+| `BufferPoolPages` | 1024 页 |
+| `DisableBufferPool` | 禁用页缓存 |
+| `BufferPoolShards` | 16。按容量选择有效的 2 的幂 |
+| `WALCheckpointBytes` | 16 MiB。提交后达到阈值时发送后台信号 |
+| `CheckpointInterval` | 30 秒 |
+| `DisableTimerCheckpoint` | 禁用定时信号 |
+| `DisableAutoCheckpoint` | 禁用阈值和定时信号。同步 Checkpoint 与关闭刷盘仍可用 |
 
-Access Layer 可以把 `child.ID()` 编码进父页，让两页在同一批次提交。重开同一数据库后，读取父页并解码得到 `childID`，再调用 `arena.Page(childID)` 取得新的子页句柄。如果分配被回滚，对应页号可被重新使用，通过旧页号再次查询会解析到当前占用该页号的页。
-
-回收后，旧句柄立即失效，重新分配相同页号会得到新句柄。若回滚，恢复原有已提交页的内容和句柄，并永久废弃本轮重新分配产生的句柄。Access Layer 须在同一批次移除所有指向被回收页的树引用。空闲页目录、页数据和尾部收缩随同一个快照提交。
+`Checkpoint()` 等待已提交状态刷盘。`Stats()` 返回缓存命中、未命中和驱逐累计计数，以及 WAL 字节数、提交 LSN 和 Checkpoint LSN。
 
 ## 验证
 
-在仓库根目录运行 `go test ./internal/physical`。文件和页测试覆盖文件头校验、相邻页隔离、短写补零及越界写入保护。提交测试验证连续提交后重开能读到整批新页，也验证两页修改已写入临时快照、主文件尚未替换时中断，重开仍能读到两页旧值和原页数。[文件生命周期测试](../internal/physical/arena_test.go) · [页读写测试](../internal/physical/page_test.go)
+`go test -race -v ./internal/physical/...` 覆盖 WAL 崩溃重放、尾帧损坏、页号复用、单槽损坏、主文件刷盘中断、并发提交与 Checkpoint 轮转。[WAL 测试](../internal/physical/wal_test.go) · [Checkpoint 测试](../internal/physical/checkpoint_test.go)
 
-回收测试覆盖空闲槽位复用、释放与复用后回滚、提交后重开、尾部截短和空闲目录损坏。回滚测试覆盖已提交页恢复、撤销分配后复用页号时旧句柄仍然失效，以及在同一个 Arena 上继续提交并重开。页引用测试通过父页保存子页号，重开后沿该引用读回子页内容。[回滚测试](../internal/physical/arena_test.go) · [页引用测试](../internal/physical/page_test.go)
+以 `go test ./internal/physical -run '^$' -bench '^Benchmark' -benchtime=200ms -cpu=1,4,8` 比较千页库的单页提交，以及端到端和缓存池直测的并行读取。[性能基准](../internal/physical/arena_bench_test.go)
