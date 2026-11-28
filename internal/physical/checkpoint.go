@@ -56,19 +56,23 @@ func (a *Arena) runCheckpointer() {
 	}
 }
 
-func (a *Arena) snapshotCheckpoint() (checkpointSnapshot, bool, error) {
+func (a *Arena) snapshotCheckpoint(closing bool) (checkpointSnapshot, bool, error) {
 	a.wal.mu.RLock()
 	defer a.wal.mu.RUnlock()
 	var empty checkpointSnapshot
 	if a.wal.broken {
 		return empty, false, dberr.ErrCommitUncertain
 	}
-	if a.wal.committed.lsn == a.wal.super.checkpointLSN {
+	target := a.wal.committed.lsn
+	if !closing {
+		for lsn := range a.wal.readers {
+			target = min(target, lsn)
+		}
+	}
+	if target <= a.wal.super.checkpointLSN {
 		return empty, false, nil
 	}
-	state := a.wal.committed
-	state.free = maps.Clone(state.free)
-	state.index = maps.Clone(state.index)
+	state := a.wal.checkpointStateLocked(target)
 	sb := a.wal.super
 	sb.checkpointLSN = state.lsn
 	sb.pageCount = state.pageCount
@@ -82,7 +86,7 @@ func (a *Arena) snapshotCheckpoint() (checkpointSnapshot, bool, error) {
 }
 
 func (a *Arena) checkpoint(closing bool) error {
-	snap, needed, err := a.snapshotCheckpoint()
+	snap, needed, err := a.snapshotCheckpoint(closing)
 	if err != nil {
 		if closing {
 			return nil
@@ -153,18 +157,21 @@ func flushCheckpoint(file *os.File, sb superblock, state walState, wal *os.File)
 	return file.Sync()
 }
 
-func (a *Arena) ensureWAL() error {
-	if a.wal.file == nil {
+func (a *Arena) ensureWAL() (*os.File, int64, error) {
+	a.wal.mu.RLock()
+	file, end, base := a.wal.file, a.wal.end, a.wal.base
+	a.wal.mu.RUnlock()
+	if file == nil {
 		if err := a.checkCurrentFile(); err != nil {
-			return err
+			return nil, 0, err
 		}
 		path := a.path + "-wal"
 		next, err := newWALTemp(path)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
 		defer os.Remove(next.Name())
-		end, err := writeWALHeader(next, a.pageSize, a.wal.committed.walBase)
+		end, err = writeWALHeader(next, a.pageSize, base)
 		if err == nil {
 			err = next.Sync()
 		}
@@ -172,12 +179,15 @@ func (a *Arena) ensureWAL() error {
 			err = os.Rename(next.Name(), path)
 		}
 		if err != nil {
-			return errors.Join(err, next.Close())
+			return nil, 0, errors.Join(err, next.Close())
 		}
-		a.wal.file, a.wal.committed.end = next, end
+		file = next
+		a.wal.mu.Lock()
+		a.wal.file, a.wal.end = file, end
 		a.wal.needsDir = true
+		a.wal.mu.Unlock()
 	}
-	return a.syncWALDirectory()
+	return file, end, a.syncWALDirectory()
 }
 
 func newWALTemp(path string) (*os.File, error) {
@@ -189,13 +199,18 @@ func newWALTemp(path string) (*os.File, error) {
 }
 
 func (a *Arena) syncWALDirectory() error {
-	if !a.wal.needsDir {
+	a.wal.mu.RLock()
+	needsDir := a.wal.needsDir
+	a.wal.mu.RUnlock()
+	if !needsDir {
 		return nil
 	}
 	if err := syncDirectory(filepath.Dir(a.path)); err != nil {
 		return err
 	}
+	a.wal.mu.Lock()
 	a.wal.needsDir = false
+	a.wal.mu.Unlock()
 	return nil
 }
 
@@ -217,7 +232,7 @@ func (a *Arena) rotateCheckpoint(snap checkpointSnapshot) error {
 		return err
 	}
 	a.wal.mu.RLock()
-	copied := a.wal.committed.end
+	copied := a.wal.end
 	a.wal.mu.RUnlock()
 	if err := copyWALSuffix(next, baseEnd, snap.wal, snap.state.end, copied); err != nil {
 		return err
@@ -226,27 +241,31 @@ func (a *Arena) rotateCheckpoint(snap checkpointSnapshot) error {
 		return err
 	}
 	synced := copied
+	var end int64
 	for {
-		a.wal.mu.Lock()
-		if a.wal.broken {
-			a.wal.mu.Unlock()
+		a.wal.writeMu.Lock()
+		a.wal.mu.RLock()
+		end = a.wal.end
+		broken := a.wal.broken
+		a.wal.mu.RUnlock()
+		if broken {
+			a.wal.writeMu.Unlock()
 			return dberr.ErrCommitUncertain
 		}
-		end := a.wal.committed.end
 		if end-copied <= 1<<20 {
 			break
 		}
-		a.wal.mu.Unlock()
+		a.wal.writeMu.Unlock()
 		if err := copyWALSuffix(next, baseEnd+(copied-snap.state.end), snap.wal, copied, end); err != nil {
 			return err
 		}
 		copied = end
 	}
-	defer a.wal.mu.Unlock()
-	if err := copyWALSuffix(next, baseEnd+(copied-snap.state.end), snap.wal, copied, a.wal.committed.end); err != nil {
+	defer a.wal.writeMu.Unlock()
+	if err := copyWALSuffix(next, baseEnd+(copied-snap.state.end), snap.wal, copied, end); err != nil {
 		return err
 	}
-	if synced != a.wal.committed.end {
+	if synced != end {
 		if err := next.Sync(); err != nil {
 			return err
 		}
@@ -260,29 +279,24 @@ func (a *Arena) rotateCheckpoint(snap checkpointSnapshot) error {
 		current, statErr := os.Stat(path)
 		replacement, infoErr := next.Stat()
 		if statErr != nil || infoErr != nil {
-			a.wal.broken = true
+			a.markWALBroken()
 			return errors.Join(renameErr, statErr, infoErr)
 		}
 		if !os.SameFile(current, replacement) {
 			old, oldErr := snap.wal.Stat()
 			if oldErr != nil || !os.SameFile(current, old) {
-				a.wal.broken = true
+				a.markWALBroken()
 			}
 			return errors.Join(renameErr, oldErr)
 		}
 	}
 	installed = true
-	for id, offset := range a.wal.committed.index {
-		if offset < snap.state.end {
-			delete(a.wal.committed.index, id)
-		} else {
-			a.wal.committed.index[id] = baseEnd + (offset - snap.state.end)
-		}
-	}
-	a.wal.committed.end = baseEnd + (a.wal.committed.end - snap.state.end)
+	a.wal.mu.Lock()
+	a.wal.compactLocked(snap.state, baseEnd, a.pool)
 	a.wal.super = snap.super
 	a.wal.file = next
 	a.wal.needsDir = true
+	a.wal.mu.Unlock()
 	return errors.Join(renameErr, a.syncWALDirectory(), snap.wal.Close())
 }
 
@@ -320,8 +334,9 @@ func (a *Arena) removeCheckpointWAL() error {
 	a.wal.mu.Lock()
 	a.wal.super = sb
 	a.wal.file = nil
-	a.wal.committed.end = 0
-	clear(a.wal.committed.index)
+	a.wal.end = 0
+	a.wal.frames = nil
+	clear(a.wal.versions)
 	a.wal.mu.Unlock()
 	return errors.Join(syncDirectory(filepath.Dir(a.path)), wal.Close())
 }

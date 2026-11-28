@@ -146,7 +146,7 @@ func (m tableMeta) checkReferences() error {
 
 var _ access.CatalogView = (*Database)(nil)
 
-func (db *Database) table(id access.TableID) (tableMeta, error) {
+func (db *readDatabase) table(id access.TableID) (tableMeta, error) {
 	key := tableMetaKey(id)
 	data, found, err := db.schemas.Find(key)
 	if err == nil && !found {
@@ -159,8 +159,8 @@ func (db *Database) table(id access.TableID) (tableMeta, error) {
 	return decodeTableMeta(key, data)
 }
 
-// GetTableByID 读取当前批次中的表定义
-func (db *Database) GetTableByID(id access.TableID) (*access.TableSchema, error) {
+// GetTableByID 读取当前视图中的表定义
+func (db *readDatabase) GetTableByID(id access.TableID) (*access.TableSchema, error) {
 	m, err := db.table(id)
 	if err != nil {
 		return nil, err
@@ -168,8 +168,8 @@ func (db *Database) GetTableByID(id access.TableID) (*access.TableSchema, error)
 	return new(m.tableSchema()), nil
 }
 
-// GetTableByName 按表名扫描当前批次的系统 Schema 树
-func (db *Database) GetTableByName(name string) (*access.TableSchema, error) {
+// GetTableByName 按表名扫描当前视图的系统 Schema 树
+func (db *readDatabase) GetTableByName(name string) (*access.TableSchema, error) {
 	for entry, err := range db.schemas.Scan(nil, nil) {
 		if err != nil {
 			return nil, err
@@ -185,8 +185,8 @@ func (db *Database) GetTableByName(name string) (*access.TableSchema, error) {
 	return nil, dberr.ErrTableNotFound
 }
 
-// ListTables 按 TableID 递增顺序返回当前批次可见的表
-func (db *Database) ListTables() ([]*access.TableSchema, error) {
+// ListTables 按 TableID 递增顺序返回当前视图可见的表
+func (db *readDatabase) ListTables() ([]*access.TableSchema, error) {
 	var tables []*access.TableSchema
 	for entry, err := range db.schemas.Scan(nil, nil) {
 		if err != nil {
@@ -203,14 +203,34 @@ func (db *Database) ListTables() ([]*access.TableSchema, error) {
 
 // TableTree 通过两级目录打开表记录树
 func (db *Database) TableTree(id access.TableID) (*BTree, error) {
-	root, found, err := db.directory.lookup(id)
+	root, err := db.tableRoot(id)
 	if err != nil {
 		return nil, err
 	}
-	if !found {
-		return nil, dberr.ErrTableNotFound
-	}
 	return OpenBTree(db.arena, root)
+}
+
+func (db *readDatabase) readTableTree(id access.TableID) (*readBTree, error) {
+	root, err := db.tableRoot(id)
+	if err != nil {
+		return nil, err
+	}
+	return openReadBTree(db.pages, root)
+}
+
+func (db *readDatabase) readIndexTree(root physical.PageID) (*readIndexTree, error) {
+	return openReadIndexTree(db.pages, root)
+}
+
+func (db *readDatabase) tableRoot(id access.TableID) (physical.PageID, error) {
+	root, found, err := db.directory.lookup(id)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, dberr.ErrTableNotFound
+	}
+	return root, nil
 }
 
 func (db *Database) saveTable(m tableMeta) error {

@@ -458,13 +458,31 @@ func testTxnRollbackAndVisibility(t *testing.T, store access.DataAccess) {
 	if err != nil {
 		t.Fatalf("Begin txn1 failed: %v", err)
 	}
-	if _, err := store.Begin(); !errors.Is(err, dberr.ErrTxnConflict) {
-		t.Fatalf("expected ErrTxnConflict for concurrent active txn, got %v", err)
+	concurrent, err := store.Begin()
+	if err != nil && !errors.Is(err, dberr.ErrTxnConflict) {
+		t.Fatalf("concurrent Begin failed: %v", err)
+	}
+	if err == nil && concurrent == nil {
+		t.Fatal("concurrent Begin returned a nil transaction without an error")
 	}
 
 	tbl := createStudentsTable(t, store, txn1)
 	if _, err := store.GetTableByName(txn1, "students"); err != nil {
 		t.Fatalf("expected read-your-own-writes table visible in txn1: %v", err)
+	}
+	if concurrent != nil {
+		if _, err := store.GetTableByName(concurrent, "students"); !errors.Is(err, dberr.ErrTableNotFound) {
+			t.Fatalf("uncommitted table visible in concurrent transaction: %v", err)
+		}
+		if _, err := store.CreateTable(concurrent, &access.TableSchema{
+			Name:    "competitor",
+			Columns: tbl.Columns,
+		}); !errors.Is(err, dberr.ErrTxnConflict) {
+			t.Fatalf("concurrent write: got %v, want ErrTxnConflict", err)
+		}
+		if err := store.Rollback(concurrent); err != nil {
+			t.Fatalf("rollback of concurrent transaction failed: %v", err)
+		}
 	}
 
 	iter, err := store.Scan(txn1, tbl.ID)

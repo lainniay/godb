@@ -22,9 +22,11 @@
 
 ## 缓存与 WAL
 
-`Page.Read()` 依次查询待提交页、Buffer Pool、`walIndex` 指向的 WAL 镜像和主文件，返回整页的独立副本。Buffer Pool 以页号按位分片，每个分片维护独立 LRU 和锁。驱逐只丢弃缓存副本。已提交且尚未刷盘的页仍可从 WAL 读取。[Page 实现](../internal/physical/page.go) · [缓存实现](../internal/physical/buffer_pool.go)
+`Page.Read()` 依次读取当前批次、已入队但尚未同步的暂存页，以及已持久化的页版本。WAL 内存索引为每个页号保存有序的提交版本及文件偏移，读取选择不晚于目标 LSN 的最新版本，在没有对应 WAL 镜像时读取主文件。Buffer Pool 使用页号与版本 LSN 作为缓存键，主文件版本使用 LSN 0。同一页号的各版本位于同一 LRU 分片，驱逐只丢弃缓存副本。所有页读取均返回整页的独立副本。[Page 实现](../internal/physical/page.go) · [缓存实现](../internal/physical/buffer_pool.go)
 
-`Commit()` 向 `<path>-wal` 追加一个整批提交帧并同步。成功后公布该批次的页数、空闲页变化和页镜像偏移。短页写入在镜像中补零。空批次和 `Rollback()` 无需写 WAL。回滚恢复原来已提交页的句柄，本批次分配的句柄永久失效。WAL 追加失败时同步截断回原位置后可重试。若无法确认截断持久化，或同步提交帧失败，Arena 关闭并返回 `ErrCommitUncertain`，重新打开时由 WAL 决定可恢复的结果。
+`CommitAsync()` 将当前批次放入有界队列，返回一个报告持久化结果的通道。调用方负责串行组织每批页修改和入队，随后可以在等待结果期间开始下一批。队列满时入队等待可用位置。写者看到的是最新入队 LSN（`stagedLSN`）及当前批次修改，快照和 Checkpointer 只看到已持久化 LSN（`durableLSN`）。`Commit()` 入队后等待结果。空批次立即成功且无需写 WAL。`Rollback()` 只撤销当前批次，恢复到最近一次入队后的页状态及句柄，并使当前批次分配的句柄失效。
+
+WAL Flusher 按 LSN 顺序向 `<path>-wal` 追加帧，每笔提交仍有独立的 CRC32 和整页镜像，短页在镜像中补零。一组帧共享一次 WAL 同步。同步成功后，Flusher 一次公布整组的页数、空闲页变更和页镜像偏移，再通知等待者。默认收到首笔提交即收集队列里已经就绪的请求，也可配置短暂合批等待。WAL 首次准备失败时保留当前批次，调用方可以重试。入队后追加失败时尝试截断回本组起点。追加或同步失败都会使本组及后续排队请求收到 `ErrCommitUncertain`。同步调用遇到该错误会关闭 Arena，重开时由 WAL 确定可恢复的提交前缀。[组提交实现](../internal/physical/flusher.go)
 
 | WAL 区段 | 字段顺序 |
 | --- | --- |
@@ -35,11 +37,17 @@
 
 重开时，若有 WAL，则从基线重放 LSN 连续的完整帧，丢弃可识别的未完成尾帧。WAL 基线必须能与所选 Superblock 衔接，恢复后的 LSN 必须至少到达该槽记录的 Checkpoint LSN。刷盘中断时保留的 WAL 可以重建空闲目录并重写被部分覆盖的页。活跃页缺少 WAL 镜像时，主文件必须完整覆盖该页，否则打开报错。若较新的已同步槽损坏且仅剩的 WAL 基线超过旧槽 LSN，打开同样报错。CRC32 用于检测损坏，无法保证修复任意介质损坏。
 
+## 只读快照
+
+`Arena.Snapshot()` 记录最新已提交的 LSN 和页数，并增加该 LSN 的读者计数。创建时只登记引用，无需复制页或空闲集合。`Snapshot.Page(id)` 从当前已提交的空闲状态逆向应用目标 LSN 之后的变化，判断页在快照中是否可用。`SnapshotPage.Read()` 固定读取该 LSN 的已提交内容。写者回滚、释放或复用页号时，旧快照继续读取捕获时的状态。[快照实现](../internal/physical/snapshot.go) · [版本索引](../internal/physical/wal_versions.go)
+
+`Snapshot.Close()` 归还版本引用，可重复调用。关闭快照或 Arena 后，相关快照页无法继续读取。旧快照保持打开时，WAL 和内存索引会保留它需要的版本，使用完应及时关闭。
+
 ## Checkpoint 与选项
 
-后台 Checkpointer 接收 WAL 阈值、定时、同步请求和停止信号。它在 WAL 锁下复制已提交的页偏移和空闲集合，释放锁后按页号升序读取快照版本并刷主文件。并发提交继续向当前 WAL 追加。轮转保留快照之后的帧并调整内存偏移，批量复制在锁外进行，最终尾部和轮转发布在 WAL 锁内串行完成。[Checkpoint 实现](../internal/physical/checkpoint.go)
+后台 Checkpointer 接收 WAL 阈值、定时、同步请求和停止信号。存在读者时，刷盘目标为最小活跃读取 LSN。Checkpointer 根据 WAL 基线和截至目标 LSN 的帧重建空闲状态，释放锁后按页号升序刷入对应页版本。轮转保留目标之后的帧并平移偏移，丢弃已刷盘的旧版本引用，并将缓存中对应的已刷盘版本升格为主文件版本。末尾读者退出时，若达到 WAL 阈值，可再次唤醒 Checkpointer。[Checkpoint 实现](../internal/physical/checkpoint.go)
 
-前台按 Arena 批次锁、WAL 锁、缓存分片锁的顺序获取所需锁。Checkpointer 只使用 WAL 锁，主文件刷盘期间不持有这些锁。关闭丢弃待提交批次，等待最终 Checkpoint 并释放文件。刷盘失败时保留 WAL 供下次恢复。
+锁顺序为 `Arena.mu` → `wal.writeMu` → `wal.mu` → 缓存分片锁。暂存由 `Arena.mu` 保护。Flusher 不获取 `Arena.mu`，持有 `wal.writeMu` 追加和同步 WAL，再短暂获取 `wal.mu` 发布结果。快照读取只持有 WAL 元数据的读锁和所需缓存分片锁。Checkpointer 刷主文件时释放这些锁，轮转尾段由 `wal.writeMu` 与 WAL 追加串行，文件及版本索引的切换由 `wal.mu` 保护。关闭 Arena 时停止接收新写入，丢弃未入队批次并等待 Flusher 排空队列，再使快照失效、刷完已持久化状态并释放文件。提交结果未知或刷盘失败时保留 WAL 供下次恢复。
 
 `Create` / `Open` 按默认配置启动。通过 `CreateWithOptions` / `OpenWithOptions` 可以调整以下参数。数值选项以 0 表示默认值，负值返回 `os.ErrInvalid`。
 
@@ -52,11 +60,13 @@
 | `CheckpointInterval` | 30 秒 |
 | `DisableTimerCheckpoint` | 禁用定时信号 |
 | `DisableAutoCheckpoint` | 禁用阈值和定时信号。同步 Checkpoint 与关闭刷盘仍可用 |
+| `GroupCommitMaxBatch` | 64。单次 WAL 同步的最大提交数 |
+| `GroupCommitDelay` | 0。收到首笔提交后的合批等待时间 |
 
-`Checkpoint()` 等待已提交状态刷盘。`Stats()` 返回缓存命中、未命中和驱逐累计计数，以及 WAL 字节数、提交 LSN 和 Checkpoint LSN。
+`Checkpoint()` 等待本次可刷到的水位线。若最旧快照已在当前基线上，本次调用直接返回。`Stats()` 返回缓存命中、未命中和驱逐累计计数，以及 WAL 字节数、提交 LSN、Checkpoint LSN 和活跃快照数。`FlushBatches` 记录成功同步的 WAL 批次数，`FlushedCommits` 记录这些批次包含的提交数。
 
 ## 验证
 
-`go test -race -v ./internal/physical/...` 覆盖 WAL 崩溃重放、尾帧损坏、页号复用、单槽损坏、主文件刷盘中断、并发提交与 Checkpoint 轮转。[WAL 测试](../internal/physical/wal_test.go) · [Checkpoint 测试](../internal/physical/checkpoint_test.go)
+`go test -race -v ./internal/physical/...` 覆盖 WAL 崩溃重放、尾帧损坏、单槽损坏、主文件刷盘中断、跨版本页号复用、部分 Checkpoint、组提交隔离、关库排空和写入失败传播。[WAL 测试](../internal/physical/wal_test.go) · [快照测试](../internal/physical/snapshot_test.go) · [组提交测试](../internal/physical/flusher_test.go)
 
-以 `go test ./internal/physical -run '^$' -bench '^Benchmark' -benchtime=200ms -cpu=1,4,8` 比较千页库的单页提交，以及端到端和缓存池直测的并行读取。[性能基准](../internal/physical/arena_bench_test.go)
+以 `go test ./internal/physical -run '^$' -bench '^BenchmarkArena(SinglePageCommit|GroupCommit)' -benchtime=500ms` 测量单页提交与不同写者并发数下的提交吞吐和每次 WAL 同步的提交数。[性能基准](../internal/physical/arena_bench_test.go)

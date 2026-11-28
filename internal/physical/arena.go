@@ -4,16 +4,18 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/lainniay/godb/internal/dberr"
 )
 
-// Options 配置缓存和自动 Checkpoint，零值使用默认配置
+// Options 配置缓存、组提交和自动 Checkpoint，零值使用默认配置
 type Options struct {
 	// BufferPoolPages 为缓存页数，0 使用 1024 页
 	BufferPoolPages int
@@ -29,6 +31,10 @@ type Options struct {
 	DisableTimerCheckpoint bool
 	// DisableAutoCheckpoint 禁用阈值和定时触发
 	DisableAutoCheckpoint bool
+	// GroupCommitMaxBatch 为单次 WAL 同步的最大提交数，0 使用 64
+	GroupCommitMaxBatch int
+	// GroupCommitDelay 为收到首笔提交后的合批等待时间，0 表示立即处理
+	GroupCommitDelay time.Duration
 }
 
 // Stats 是 Arena 当前缓存和 WAL 的统计快照
@@ -36,6 +42,14 @@ type Stats struct {
 	Hits, Misses, Evictions     uint64
 	CommittedLSN, CheckpointLSN uint64
 	WALBytes                    int64
+	// StagedLSN 为最近入队的提交 LSN
+	StagedLSN uint64
+	// ActiveReaders 为尚未关闭的快照数
+	ActiveReaders int
+	// FlushBatches 为成功同步的 WAL 批次数
+	FlushBatches uint64
+	// FlushedCommits 为已通过 WAL 批次同步的提交数
+	FlushedCommits uint64
 }
 
 // Arena 管理同一磁盘文件中的定长页及当前待提交的批次
@@ -46,6 +60,8 @@ type Arena struct {
 	pageSize       uint64
 	pageCount      uint64
 	pending        map[PageID][]byte
+	staged         stagedState
+	stagedPages    map[PageID]stagedPage
 	free           pageSet
 	generations    map[PageID]uint64
 	nextGeneration uint64
@@ -56,6 +72,14 @@ type Arena struct {
 	wal  walStore
 	pool *bufferPool
 
+	walReady   atomic.Bool
+	durableLSN atomic.Uint64
+	flushCh    chan *flushRequest
+	flushStop  chan struct{}
+	flushDone  chan struct{}
+	flushErr   error
+	syncWAL    func(*os.File) error
+
 	opts      Options
 	trigger   chan struct{}
 	syncReq   chan chan error
@@ -65,13 +89,34 @@ type Arena struct {
 }
 
 type walStore struct {
-	mu        sync.RWMutex
-	file      *os.File
-	committed walState
-	super     superblock
-	diskGen   uint64
-	needsDir  bool
-	broken    bool
+	writeMu        sync.Mutex
+	mu             sync.RWMutex
+	file           *os.File
+	base           walBase
+	committed      walBase
+	end            int64
+	versions       map[PageID][]pageVersion
+	frames         []walFrameMeta
+	readers        map[uint64]int
+	readerCount    int
+	closed         bool
+	super          superblock
+	diskGen        uint64
+	needsDir       bool
+	broken         bool
+	flushBatches   uint64
+	flushedCommits uint64
+}
+
+type stagedState struct {
+	lsn       atomic.Uint64
+	pageCount uint64
+	free      pageSet
+}
+
+type stagedPage struct {
+	lsn  uint64
+	data []byte
 }
 
 type pageSlot struct {
@@ -82,6 +127,9 @@ type pageSlot struct {
 func normalizeOptions(opts Options) (Options, error) {
 	if opts.BufferPoolPages < 0 || opts.BufferPoolShards < 0 || opts.WALCheckpointBytes < 0 || opts.CheckpointInterval < 0 {
 		return opts, fmt.Errorf("invalid Arena options: %w", os.ErrInvalid)
+	}
+	if opts.GroupCommitMaxBatch < 0 || opts.GroupCommitMaxBatch > math.MaxInt/2 || opts.GroupCommitDelay < 0 {
+		return opts, fmt.Errorf("invalid group commit options: %w", os.ErrInvalid)
 	}
 	if opts.BufferPoolPages == 0 {
 		opts.BufferPoolPages = 1024
@@ -95,6 +143,9 @@ func normalizeOptions(opts Options) (Options, error) {
 	if opts.CheckpointInterval == 0 {
 		opts.CheckpointInterval = 30 * time.Second
 	}
+	if opts.GroupCommitMaxBatch == 0 {
+		opts.GroupCommitMaxBatch = 64
+	}
 	return opts, nil
 }
 
@@ -104,34 +155,50 @@ func newArena(file *os.File, path string, sb superblock, free pageSet, opts Opti
 		pages = 0
 	}
 	a := &Arena{
-		file:        file,
-		path:        path,
-		pageSize:    sb.pageSize,
-		pageCount:   sb.pageCount,
-		pending:     make(map[PageID][]byte),
+		file:      file,
+		path:      path,
+		pageSize:  sb.pageSize,
+		pageCount: sb.pageCount,
+		pending:   make(map[PageID][]byte),
+		staged: stagedState{
+			pageCount: sb.pageCount,
+			free:      maps.Clone(free),
+		},
+		stagedPages: make(map[PageID]stagedPage),
 		free:        free,
 		generations: make(map[PageID]uint64),
 		before:      make(map[PageID]pageSlot),
 		closeDone:   make(chan struct{}),
 		wal: walStore{
-			committed: walState{
-				walBase: walBase{
-					lsn:       sb.checkpointLSN,
-					pageCount: sb.pageCount,
-					free:      maps.Clone(free),
-				},
-				index: make(map[PageID]int64),
+			base: walBase{
+				lsn:       sb.checkpointLSN,
+				pageCount: sb.pageCount,
+				free:      maps.Clone(free),
 			},
-			super:   sb,
-			diskGen: sb.generation,
+			committed: walBase{
+				lsn:       sb.checkpointLSN,
+				pageCount: sb.pageCount,
+				free:      maps.Clone(free),
+			},
+			versions: make(map[PageID][]pageVersion),
+			readers:  make(map[uint64]int),
+			super:    sb,
+			diskGen:  sb.generation,
 		},
-		pool:     newBufferPool(pages, opts.BufferPoolShards),
-		opts:     opts,
-		trigger:  make(chan struct{}, 1),
-		syncReq:  make(chan chan error),
-		stop:     make(chan struct{}),
-		ckptDone: make(chan struct{}),
+		pool:      newBufferPool(pages, opts.BufferPoolShards),
+		flushCh:   make(chan *flushRequest, max(2*opts.GroupCommitMaxBatch, 128)),
+		flushStop: make(chan struct{}),
+		flushDone: make(chan struct{}),
+		syncWAL:   (*os.File).Sync,
+		opts:      opts,
+		trigger:   make(chan struct{}, 1),
+		syncReq:   make(chan chan error),
+		stop:      make(chan struct{}),
+		ckptDone:  make(chan struct{}),
 	}
+	a.staged.lsn.Store(sb.checkpointLSN)
+	a.durableLSN.Store(sb.checkpointLSN)
+	go a.runWALFlusher()
 	go a.runCheckpointer()
 	return a
 }
@@ -214,7 +281,7 @@ func Open(path string) (*Arena, error) {
 	return OpenWithOptions(path, opts)
 }
 
-// OpenWithOptions 打开已有数据库，恢复完成后启动 Checkpointer
+// OpenWithOptions 打开已有数据库，恢复完成后启动 WAL Flusher 和 Checkpointer
 func OpenWithOptions(path string, opts Options) (*Arena, error) {
 	opts, err := normalizeOptions(opts)
 	if err != nil {
@@ -329,7 +396,7 @@ func (a *Arena) Page(id PageID) (Page, error) {
 	}, nil
 }
 
-// Rollback 撤销当前未提交批次，恢复已提交页及其句柄
+// Rollback 撤销当前未入队批次，恢复上次入队后的页及其句柄
 func (a *Arena) Rollback() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -348,39 +415,42 @@ func (a *Arena) Rollback() error {
 			delete(a.generations, id)
 		}
 	}
-	a.wal.mu.RLock()
-	a.pageCount = a.wal.committed.pageCount
-	a.wal.mu.RUnlock()
+	a.pageCount = a.staged.pageCount
 	clear(a.before)
 	clear(a.pending)
+	a.pruneStagedPages()
 	return nil
 }
 
 // Commit 持久化当前批次，结果未知时关闭 Arena 并返回 ErrCommitUncertain
 func (a *Arena) Commit() error {
-	a.mu.Lock()
-	if a.closed || a.stop == nil {
-		a.mu.Unlock()
-		return dberr.ErrArenaClosed
+	done, err := a.CommitAsync()
+	if err == nil {
+		err = <-done
 	}
-	err := a.commitBatch()
 	if errors.Is(err, dberr.ErrCommitUncertain) {
-		a.beginClose()
-		a.mu.Unlock()
-		return errors.Join(err, a.finishClose())
+		return errors.Join(err, a.Close())
 	}
-	a.mu.Unlock()
 	return err
 }
 
-func (a *Arena) commitBatch() error {
-	if len(a.pending) == 0 && len(a.before) == 0 {
-		return nil
+// CommitAsync 将当前批次交给 WAL Flusher，返回的通道报告持久化结果
+// 入队后下一批写者可见本次变更，快照只在同步成功后可见
+func (a *Arena) CommitAsync() (<-chan error, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.stop == nil {
+		return nil, dberr.ErrArenaClosed
 	}
-	a.wal.mu.Lock()
-	defer a.wal.mu.Unlock()
-	if a.wal.broken {
-		return dberr.ErrCommitUncertain
+	a.wal.mu.RLock()
+	broken := a.wal.broken
+	a.wal.mu.RUnlock()
+	if broken {
+		return nil, dberr.ErrCommitUncertain
+	}
+	a.pruneStagedPages()
+	if len(a.pending) == 0 && len(a.before) == 0 {
+		return emptyCommitResult, nil
 	}
 	dirty := make(map[PageID][]byte, len(a.pending))
 	for id, data := range a.pending {
@@ -390,7 +460,7 @@ func (a *Arena) commitBatch() error {
 	}
 	var removed, added []PageID
 	for id := range a.before {
-		wasFree, isFree := a.wal.committed.free.contains(id), a.free.contains(id)
+		wasFree, isFree := a.staged.free.contains(id), a.free.contains(id)
 		switch {
 		case wasFree && !isFree:
 			removed = append(removed, id)
@@ -398,78 +468,112 @@ func (a *Arena) commitBatch() error {
 			added = append(added, id)
 		}
 	}
-	if len(dirty) == 0 && len(removed) == 0 && len(added) == 0 && a.pageCount == a.wal.committed.pageCount {
+	if len(dirty) == 0 && len(removed) == 0 && len(added) == 0 && a.pageCount == a.staged.pageCount {
 		clear(a.pending)
 		clear(a.before)
-		return nil
+		return emptyCommitResult, nil
 	}
 	if _, err := checkedLayoutSize(a.pageSize, a.pageCount, uint64(len(a.free))); err != nil {
-		return err
+		return nil, err
 	}
-	if err := a.ensureWAL(); err != nil {
-		return err
+	stagedLSN := a.staged.lsn.Load()
+	if stagedLSN == math.MaxUint64 {
+		return nil, errors.New("WAL LSN exhausted")
 	}
-	offsets, end, err := appendWALFrame(a.wal.file, a.pageSize, a.wal.committed, a.pageCount, removed, added, dirty)
-	if err != nil {
-		if cleanup := a.truncateWAL(); cleanup != nil {
-			a.wal.broken = true
-			return errors.Join(dberr.ErrCommitUncertain, err, cleanup)
+	if !a.walReady.Load() {
+		a.wal.writeMu.Lock()
+		_, _, err := a.ensureWAL()
+		a.wal.writeMu.Unlock()
+		if err != nil {
+			return nil, err
 		}
+		a.walReady.Store(true)
+	}
+	req := &flushRequest{
+		lsn:       stagedLSN + 1,
+		pageCount: a.pageCount,
+		removed:   removed,
+		added:     added,
+		dirty:     dirty,
+		done:      make(chan error, 1),
+	}
+	a.stageCommit(req)
+	// 锁内入队保持 LSN 顺序，并确保 Close 不会越过正在入队的提交
+	a.flushCh <- req
+	return req.done, nil
+}
+
+var emptyCommitResult = func() <-chan error {
+	done := make(chan error)
+	close(done)
+	return done
+}()
+
+func (a *Arena) pruneStagedPages() {
+	durable := a.durableLSN.Load()
+	if a.staged.lsn.Load() == durable {
+		clear(a.stagedPages)
+		return
+	}
+	for id, page := range a.stagedPages {
+		if page.lsn <= durable {
+			delete(a.stagedPages, id)
+		}
+	}
+}
+
+func (a *Arena) stageCommit(req *flushRequest) {
+	for _, id := range req.removed {
+		delete(a.staged.free, id)
+	}
+	for _, id := range req.added {
+		a.staged.free[id] = struct{}{}
+		delete(a.stagedPages, id)
+	}
+	if req.pageCount < a.staged.pageCount {
+		for id := range a.stagedPages {
+			if uint64(id) >= req.pageCount {
+				delete(a.stagedPages, id)
+			}
+		}
+	}
+	for id, data := range req.dirty {
+		if uint64(len(data)) < a.pageSize {
+			data = a.fullPage(data)
+			req.dirty[id] = data
+		}
+		a.stagedPages[id] = stagedPage{
+			lsn:  req.lsn,
+			data: data,
+		}
+	}
+	a.staged.pageCount = req.pageCount
+	a.staged.lsn.Store(req.lsn)
+	clear(a.pending)
+	clear(a.before)
+}
+
+func truncateWAL(wal *os.File, end int64) error {
+	if err := wal.Truncate(end); err != nil {
 		return err
 	}
-	if err := a.wal.file.Sync(); err != nil {
-		a.wal.broken = true
-		return errors.Join(dberr.ErrCommitUncertain, err)
-	}
-	a.publishCommit(dirty, offsets, end, removed, added)
-	if !a.opts.DisableAutoCheckpoint && end >= a.opts.WALCheckpointBytes {
+	return wal.Sync()
+}
+
+func (a *Arena) markWALBroken() {
+	a.wal.mu.Lock()
+	a.wal.broken = true
+	a.wal.mu.Unlock()
+}
+
+func (a *Arena) signalCheckpointLocked() {
+	if !a.opts.DisableAutoCheckpoint && a.wal.end >= a.opts.WALCheckpointBytes &&
+		a.wal.committed.lsn > a.wal.super.checkpointLSN {
 		select {
 		case a.trigger <- struct{}{}:
 		default:
 		}
 	}
-	return nil
-}
-
-func (a *Arena) truncateWAL() error {
-	if err := a.wal.file.Truncate(a.wal.committed.end); err != nil {
-		return err
-	}
-	return a.wal.file.Sync()
-}
-
-func (a *Arena) publishCommit(dirty map[PageID][]byte, offsets map[PageID]int64, end int64, removed, added []PageID) {
-	for _, id := range removed {
-		delete(a.wal.committed.free, id)
-	}
-	for _, id := range added {
-		a.wal.committed.free[id] = struct{}{}
-		delete(a.wal.committed.index, id)
-		a.pool.invalidate(id)
-	}
-	if a.pageCount < a.wal.committed.pageCount {
-		for id := range a.wal.committed.index {
-			if uint64(id) >= a.pageCount {
-				delete(a.wal.committed.index, id)
-			}
-		}
-		a.pool.invalidateFrom(PageID(a.pageCount))
-	}
-	for id, offset := range offsets {
-		a.wal.committed.index[id] = offset
-		if !a.opts.DisableBufferPool {
-			data := dirty[id]
-			if uint64(len(data)) < a.pageSize {
-				data = a.fullPage(data)
-			}
-			a.pool.putOwned(id, data)
-		}
-	}
-	a.wal.committed.pageCount = a.pageCount
-	a.wal.committed.end = end
-	a.wal.committed.lsn++
-	clear(a.pending)
-	clear(a.before)
 }
 
 func (a *Arena) fullPage(data []byte) []byte {
@@ -478,7 +582,7 @@ func (a *Arena) fullPage(data []byte) []byte {
 	return page
 }
 
-// Close 丢弃待提交批次，刷盘后释放文件和后台协程，可重复调用
+// Close 丢弃未入队批次，等待已入队批次落盘后释放文件和后台协程，可重复调用
 func (a *Arena) Close() error {
 	if a.stop == nil {
 		return nil
@@ -500,22 +604,36 @@ func (a *Arena) beginClose() {
 	a.before = nil
 	a.generations = nil
 	a.free = nil
-	close(a.stop)
+	a.staged.free = nil
+	a.stagedPages = nil
+	close(a.flushStop)
 }
 
 func (a *Arena) finishClose() error {
+	<-a.flushDone
+	a.wal.mu.Lock()
+	a.wal.closed = true
+	clear(a.wal.readers)
+	a.wal.readerCount = 0
+	a.wal.mu.Unlock()
+	close(a.stop)
 	<-a.ckptDone
 	a.wal.mu.Lock()
 	defer a.wal.mu.Unlock()
 	defer close(a.closeDone)
-	err := a.ckptError
+	err := errors.Join(a.flushErr, a.ckptError)
 	if a.wal.file != nil {
 		err = errors.Join(err, a.wal.file.Close())
 	}
 	return errors.Join(err, a.file.Close())
 }
 
-// Stats 返回缓存计数和已提交的 WAL 位置
+// StagedLSN 返回写者可见的最新入队提交 LSN
+func (a *Arena) StagedLSN() uint64 {
+	return a.staged.lsn.Load()
+}
+
+// Stats 返回缓存计数和 WAL 位置
 func (a *Arena) Stats() Stats {
 	if a.stop == nil {
 		var empty Stats
@@ -525,12 +643,16 @@ func (a *Arena) Stats() Stats {
 	defer a.wal.mu.RUnlock()
 	hits, misses, evictions := a.pool.stats()
 	return Stats{
-		Hits:          hits,
-		Misses:        misses,
-		Evictions:     evictions,
-		CommittedLSN:  a.wal.committed.lsn,
-		CheckpointLSN: a.wal.super.checkpointLSN,
-		WALBytes:      a.wal.committed.end,
+		Hits:           hits,
+		Misses:         misses,
+		Evictions:      evictions,
+		CommittedLSN:   a.wal.committed.lsn,
+		CheckpointLSN:  a.wal.super.checkpointLSN,
+		WALBytes:       a.wal.end,
+		StagedLSN:      a.StagedLSN(),
+		ActiveReaders:  a.wal.readerCount,
+		FlushBatches:   a.wal.flushBatches,
+		FlushedCommits: a.wal.flushedCommits,
 	}
 }
 

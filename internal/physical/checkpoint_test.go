@@ -111,7 +111,7 @@ func TestCheckpointRotatesWithNewerCommit(t *testing.T) {
 	if err := a.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	snap, needed, err := a.snapshotCheckpoint()
+	snap, needed, err := a.snapshotCheckpoint(false)
 	if err != nil || !needed {
 		t.Fatalf("checkpoint snapshot needed=%v: %v", needed, err)
 	}

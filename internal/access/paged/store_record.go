@@ -23,19 +23,19 @@ func rowKeyBytes(key TreeKey) access.RowKey {
 }
 
 func (s *Store) Scan(txn access.Txn, tableID access.TableID) (access.RecordIterator, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.requireActiveTxn(txn); err != nil {
+	t, db, err := s.lockRead(txn)
+	if err != nil {
 		return nil, err
 	}
-	m, tree, err := s.tableRecords(tableID)
+	defer t.unlockRead()
+	m, tree, err := db.readTableRecords(tableID)
 	if err != nil {
 		return nil, err
 	}
 	schema := access.TableSchema{
 		Columns: m.columns,
 	}
-	return newStoreCursor(s, func(yield func(access.RecordEntry, error) bool) {
+	return newStoreCursor(t, func(yield func(access.RecordEntry, error) bool) {
 		for entry, err := range tree.Scan(nil, nil) {
 			var record access.RecordEntry
 			if err == nil {
@@ -58,7 +58,16 @@ func (s *Store) tableRecords(id access.TableID) (tableMeta, *BTree, error) {
 	return m, tree, err
 }
 
-func readRecord(tree *BTree, schema access.TableSchema, key TreeKey) (datum.Row, bool, error) {
+func (db *readDatabase) readTableRecords(id access.TableID) (tableMeta, *readBTree, error) {
+	m, err := db.table(id)
+	if err != nil {
+		return m, nil, err
+	}
+	tree, err := db.readTableTree(id)
+	return m, tree, err
+}
+
+func readRecord(tree *readBTree, schema access.TableSchema, key TreeKey) (datum.Row, bool, error) {
 	data, found, err := tree.Find(key)
 	if err != nil || !found {
 		return nil, false, err
@@ -68,12 +77,12 @@ func readRecord(tree *BTree, schema access.TableSchema, key TreeKey) (datum.Row,
 }
 
 func (s *Store) Get(txn access.Txn, tableID access.TableID, key access.RowKey) (datum.Row, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.requireActiveTxn(txn); err != nil {
+	t, db, err := s.lockRead(txn)
+	if err != nil {
 		return nil, false, err
 	}
-	m, tree, err := s.tableRecords(tableID)
+	defer t.unlockRead()
+	m, tree, err := db.readTableRecords(tableID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -87,11 +96,11 @@ func (s *Store) Get(txn access.Txn, tableID access.TableID, key access.RowKey) (
 }
 
 func (s *Store) Insert(txn access.Txn, tableID access.TableID, row datum.Row) (access.RowKey, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.requireActiveTxn(txn); err != nil {
+	t, err := s.lockWrite(txn)
+	if err != nil {
 		return nil, err
 	}
+	defer t.unlockWrite()
 	m, tree, err := s.tableRecords(tableID)
 	if err != nil {
 		return nil, err
@@ -128,11 +137,11 @@ func (s *Store) Insert(txn access.Txn, tableID access.TableID, row datum.Row) (a
 }
 
 func (s *Store) Update(txn access.Txn, tableID access.TableID, key access.RowKey, row datum.Row) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.requireActiveTxn(txn); err != nil {
+	t, err := s.lockWrite(txn)
+	if err != nil {
 		return err
 	}
+	defer t.unlockWrite()
 	m, tree, err := s.tableRecords(tableID)
 	if err != nil {
 		return err
@@ -144,7 +153,7 @@ func (s *Store) Update(txn access.Txn, tableID access.TableID, key access.RowKey
 	schema := access.TableSchema{
 		Columns: m.columns,
 	}
-	old, found, err := readRecord(tree, schema, rowKey)
+	old, found, err := readRecord(&tree.readBTree, schema, rowKey)
 	if err != nil {
 		return err
 	}
@@ -177,11 +186,11 @@ func (s *Store) Update(txn access.Txn, tableID access.TableID, key access.RowKey
 }
 
 func (s *Store) Delete(txn access.Txn, tableID access.TableID, key access.RowKey) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.requireActiveTxn(txn); err != nil {
+	t, err := s.lockWrite(txn)
+	if err != nil {
 		return err
 	}
+	defer t.unlockWrite()
 	m, tree, err := s.tableRecords(tableID)
 	if err != nil {
 		return err
@@ -190,7 +199,7 @@ func (s *Store) Delete(txn access.Txn, tableID access.TableID, key access.RowKey
 	if !ok {
 		return dberr.ErrRowNotFound
 	}
-	old, found, err := readRecord(tree, access.TableSchema{
+	old, found, err := readRecord(&tree.readBTree, access.TableSchema{
 		Columns: m.columns,
 	}, rowKey)
 	if err != nil {
@@ -358,12 +367,12 @@ func (m tableMeta) hasUniqueCover(positions []int) bool {
 }
 
 func (s *Store) IndexScan(txn access.Txn, tableID access.TableID, indexID access.IndexID, bounds access.KeyRange) (access.IndexIterator, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.requireActiveTxn(txn); err != nil {
+	t, db, err := s.lockRead(txn)
+	if err != nil {
 		return nil, err
 	}
-	m, err := s.db.table(tableID)
+	defer t.unlockRead()
+	m, err := db.table(tableID)
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +396,7 @@ func (s *Store) IndexScan(txn access.Txn, tableID access.TableID, indexID access
 		return nil, err
 	}
 	if hasNullIndexValue(start) || hasNullIndexValue(end) {
-		return newStoreCursor[access.IndexEntry](s, nil), nil
+		return newStoreCursor[access.IndexEntry](t, nil), nil
 	}
 	var lower, upper []byte
 	if !bounds.Start.IsUnbounded() {
@@ -403,14 +412,14 @@ func (s *Store) IndexScan(txn access.Txn, tableID access.TableID, indexID access
 		}
 	}
 	if lower != nil && upper != nil && bytes.Compare(lower, upper) >= 0 {
-		return newStoreCursor[access.IndexEntry](s, nil), nil
+		return newStoreCursor[access.IndexEntry](t, nil), nil
 	}
-	tree, err := OpenIndexTree(s.db.arena, idx.root)
+	tree, err := db.readIndexTree(idx.root)
 	if err != nil {
 		return nil, err
 	}
 	bounded := lower != nil || upper != nil
-	return newStoreCursor(s, func(yield func(access.IndexEntry, error) bool) {
+	return newStoreCursor(t, func(yield func(access.IndexEntry, error) bool) {
 		for raw, err := range tree.Scan(lower, upper) {
 			var entry access.IndexEntry
 			if err == nil {
