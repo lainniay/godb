@@ -202,10 +202,21 @@ func TestStoreAlterAndDropTable(t *testing.T) {
 		t.Fatalf("Insert failed: %v", err)
 	}
 
+	for _, action := range []access.AlterAction{
+		nil,
+		(*access.AddColumnAction)(nil),
+		(*access.DropColumnAction)(nil),
+		(*access.RenameTableAction)(nil),
+		(*access.RenameColumnAction)(nil),
+	} {
+		if _, err := store.AlterTable(txn, tbl.ID, action); !errors.Is(err, dberr.ErrUnsupportedOp) {
+			t.Fatalf("nil action %T: got %v", action, err)
+		}
+	}
+
 	defScore := datum.IntValue(60)
-	updated, err := store.AlterTable(txn, tbl.ID, access.AlterAction{
-		Kind: access.AlterAddColumn,
-		Column: &access.ColumnSchema{
+	updated, err := store.AlterTable(txn, tbl.ID, &access.AddColumnAction{
+		Column: access.ColumnSchema{
 			Name:    "score",
 			Type:    datum.TypeInt,
 			NotNull: true,
@@ -224,8 +235,7 @@ func TestStoreAlterAndDropTable(t *testing.T) {
 		t.Fatalf("unexpected row after add column: found=%v row=%+v err=%v", found, row, err)
 	}
 
-	updated, err = store.AlterTable(txn, tbl.ID, access.AlterAction{
-		Kind:       access.AlterDropColumn,
+	updated, err = store.AlterTable(txn, tbl.ID, &access.DropColumnAction{
 		ColumnName: "age",
 	})
 	if err != nil {
@@ -235,8 +245,7 @@ func TestStoreAlterAndDropTable(t *testing.T) {
 		t.Fatalf("unexpected schema after drop column: %+v", updated)
 	}
 
-	updated, err = store.AlterTable(txn, tbl.ID, access.AlterAction{
-		Kind:    access.AlterRenameTable,
+	updated, err = store.AlterTable(txn, tbl.ID, &access.RenameTableAction{
 		NewName: "pupils",
 	})
 	if err != nil || updated.Name != "pupils" || updated.Version != 4 {
@@ -400,18 +409,8 @@ func TestStoreIndexCreateScanMaintainAndDrop(t *testing.T) {
 	}
 
 	rangeIter, err := store.IndexScan(txn, tbl.ID, ageIdx.ID, access.KeyRange{
-		Start: access.KeyBound{
-			Key: []datum.Value{
-				datum.IntValue(18),
-			},
-			Inclusive: true,
-		},
-		End: access.KeyBound{
-			Key: []datum.Value{
-				datum.IntValue(25),
-			},
-			Inclusive: true,
-		},
+		Start: access.InclusiveBound(datum.IntValue(18)),
+		End:   access.InclusiveBound(datum.IntValue(25)),
 	})
 	if err != nil {
 		t.Fatalf("Range IndexScan failed: %v", err)
@@ -429,7 +428,8 @@ func TestStoreIndexCreateScanMaintainAndDrop(t *testing.T) {
 		t.Fatalf("expected empty result for PointRange(NULL)")
 	}
 
-	allIter, err := store.IndexScan(txn, tbl.ID, ageIdx.ID, access.UnboundedRange())
+	var all access.KeyRange
+	allIter, err := store.IndexScan(txn, tbl.ID, ageIdx.ID, all)
 	if err != nil {
 		t.Fatalf("UnboundedRange IndexScan failed: %v", err)
 	}
@@ -438,6 +438,11 @@ func TestStoreIndexCreateScanMaintainAndDrop(t *testing.T) {
 		t.Fatalf("expected ordered [17, 20, 25, NULL], got %+v", allEntries)
 	}
 
+	if _, err := store.IndexScan(txn, tbl.ID, ageIdx.ID, access.KeyRange{
+		Start: access.InclusiveBound(),
+	}); !errors.Is(err, dberr.ErrSchemaMismatch) {
+		t.Fatalf("expected ErrSchemaMismatch for a bounded endpoint without a key, got %v", err)
+	}
 	if _, err := store.IndexScan(txn, tbl.ID, ageIdx.ID, access.PointRange(datum.TextValue("bad"))); !errors.Is(err, dberr.ErrTypeMismatch) {
 		t.Fatalf("expected ErrTypeMismatch for wrong bound type, got %v", err)
 	}
@@ -455,18 +460,8 @@ func TestStoreIndexCreateScanMaintainAndDrop(t *testing.T) {
 	}
 
 	afterIter, err := store.IndexScan(txn, tbl.ID, ageIdx.ID, access.KeyRange{
-		Start: access.KeyBound{
-			Key: []datum.Value{
-				datum.IntValue(18),
-			},
-			Inclusive: true,
-		},
-		End: access.KeyBound{
-			Key: []datum.Value{
-				datum.IntValue(25),
-			},
-			Inclusive: true,
-		},
+		Start: access.InclusiveBound(datum.IntValue(18)),
+		End:   access.InclusiveBound(datum.IntValue(25)),
 	})
 	if err != nil {
 		t.Fatalf("Range IndexScan after mutation failed: %v", err)
@@ -498,8 +493,7 @@ func TestStoreIndexCreateScanMaintainAndDrop(t *testing.T) {
 		t.Fatalf("expected ErrDuplicateKey from unique secondary index, got %v", err)
 	}
 
-	if _, err := store.AlterTable(txn, tbl.ID, access.AlterAction{
-		Kind:       access.AlterDropColumn,
+	if _, err := store.AlterTable(txn, tbl.ID, &access.DropColumnAction{
 		ColumnName: "age",
 	}); err != nil {
 		t.Fatalf("AlterDropColumn failed: %v", err)

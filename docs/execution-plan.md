@@ -22,7 +22,7 @@
 | `Statement` | `plan.Statement`（`plan/plan.go`） | `SQL Interpreter` 顶层输出单元（`Plan` 或 `TransactionControl`） | 否 |
 | `Batch` | `plan.Batch`（`plan/plan.go`） | 多语句请求组织容器，**不是**原子性边界 | 否 |
 | `Plan` | `plan.Plan` / `QueryPlan` / `MutationPlan` / `DDLPlan` | 静态、不可变的声明式执行计划树，可检查、可变换优化 | 否 |
-| `Expr` | `plan.ScalarExpr` / `plan.AggExpr`（`plan/expr.go`） | 静态表达式树（逐行标量表达式与分组聚合表达式分离） | 否 |
+| `Expr` | `plan.ScalarExpr` / `plan.AggregateExpr`（`plan/expr.go`） | 静态表达式树（逐行标量表达式与分组聚合表达式分离） | 否 |
 | `OutputSchema` | `plan.OutputSchema`（`plan/schema.go`） | `QueryPlan` 输出列的强类型契约，独立于 `RowIdentity` | 否 |
 | `CatalogView` | `access.CatalogView`（`access/interface.go`） | 事务内可见的只读元数据视图（`GetTableByName` / `GetTableByID` / `ListTables`） | 只读视图 |
 | `TxnContext` | `execution.TxnContext`（`execution/interface.go`） | 活动事务的运行时上下文（`ID`、`State`、`CatalogView`、`AccessTxn`） | 是 |
@@ -124,7 +124,7 @@ SQL 的绑定、优化与执行必须在同一 `TxnContext` 下基于相容的�
 
 ### 6. 表达式体系与 SQL 三值逻辑
 
-* 区分**标量表达式（`ScalarExpr`）**与**聚合表达式（`AggExpr`）**：前者包含 `LiteralExpr`、`ColumnRefExpr`、`UnaryExpr`（`-`、`NOT`、`IS NULL`、`IS NOT NULL`）、`BinaryExpr`（`+` `-` `*` `/` `=` `!=` `<` `<=` `>` `>=` `AND` `OR`）；后者仅用于 `AggregatePlan`（`COUNT`、`SUM`、`AVG`、`MIN`、`MAX`，支持 `Distinct` 标记）。
+* 区分**标量表达式（`ScalarExpr`）**与**聚合表达式（`AggregateExpr`）**：前者包含 `LiteralExpr`、`ColumnRefExpr`、`UnaryExpr`（`-`、`NOT`、`IS NULL`、`IS NOT NULL`）、`BinaryExpr`（`+` `-` `*` `/` `=` `!=` `<` `<=` `>` `>=` `AND` `OR`）；后者仅用于 `AggregatePlan`（`COUNT`、`SUM`、`AVG`、`MIN`、`MAX`，支持 `Distinct` 标记）。
 * 标量布尔求值遵循 SQL **三值逻辑（`datum.TriBool`：`TriTrue` / `TriFalse` / `TriUnknown`）**：
   * 涉及 `NULL` 的普通比较（如 `NULL = 1`、`NULL = NULL`）结果为 `NULL`（`TriUnknown`）。
   * `IS NULL` / `IS NOT NULL` 始终返回确定布尔值。

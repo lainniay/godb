@@ -128,26 +128,27 @@ func (s *Store) IndexScan(txn access.Txn, tableID access.TableID, indexID access
 	if err != nil {
 		return nil, err
 	}
-	if err := validateKeyBound(keyRange.Start, colTypes); err != nil {
+	start, end := keyRange.Start.Key(), keyRange.End.Key()
+	if err := validateKeyBound(keyRange.Start, start, colTypes); err != nil {
 		return nil, err
 	}
-	if err := validateKeyBound(keyRange.End, colTypes); err != nil {
+	if err := validateKeyBound(keyRange.End, end, colTypes); err != nil {
 		return nil, err
 	}
 
-	if isEmptyKeyRange(keyRange) {
+	if isEmptyKeyRange(keyRange, start, end) {
 		return &indexIterator{
 			txn: mt,
 		}, nil
 	}
 
-	bounded := !keyRange.Start.Unbounded || !keyRange.End.Unbounded
+	bounded := !keyRange.Start.IsUnbounded() || !keyRange.End.IsUnbounded()
 	matched := make([]access.IndexEntry, 0)
 	for _, entry := range idxData.entries {
 		if bounded && hasNullValue(entry.key) {
 			continue
 		}
-		ok, err := keyInRange(entry.key, keyRange)
+		ok, err := keyInRange(entry.key, keyRange, start, end)
 		if err != nil {
 			return nil, err
 		}
@@ -349,16 +350,16 @@ func extractIndexKey(row datum.Row, colPositions []int) []datum.Value {
 	return key
 }
 
-func validateKeyBound(bound access.KeyBound, colTypes []datum.DataType) error {
-	if bound.Unbounded {
+func validateKeyBound(bound access.KeyBound, key []datum.Value, colTypes []datum.DataType) error {
+	if bound.IsUnbounded() {
 		return nil
 	}
-	if len(bound.Key) == 0 || len(bound.Key) > len(colTypes) {
+	if len(key) == 0 || len(key) > len(colTypes) {
 		return dberr.ErrSchemaMismatch
 	}
-	for i, val := range bound.Key {
+	for i, val := range key {
 		v := normalizeValue(val)
-		if v.IsNil || v.Type == datum.TypeNull {
+		if v.IsNull() {
 			continue
 		}
 		if v.Type != colTypes[i] {
@@ -368,49 +369,49 @@ func validateKeyBound(bound access.KeyBound, colTypes []datum.DataType) error {
 	return nil
 }
 
-func isEmptyKeyRange(kr access.KeyRange) bool {
-	if !kr.Start.Unbounded && hasNullValue(kr.Start.Key) {
+func isEmptyKeyRange(kr access.KeyRange, start, end []datum.Value) bool {
+	if !kr.Start.IsUnbounded() && hasNullValue(start) {
 		return true
 	}
-	if !kr.End.Unbounded && hasNullValue(kr.End.Key) {
+	if !kr.End.IsUnbounded() && hasNullValue(end) {
 		return true
 	}
-	if kr.Start.Unbounded || kr.End.Unbounded {
+	if kr.Start.IsUnbounded() || kr.End.IsUnbounded() {
 		return false
 	}
-	minLen := len(kr.Start.Key)
-	if len(kr.End.Key) < minLen {
-		minLen = len(kr.End.Key)
+	minLen := len(start)
+	if len(end) < minLen {
+		minLen = len(end)
 	}
-	cmp, err := compareKeys(kr.Start.Key[:minLen], kr.End.Key[:minLen])
+	cmp, err := compareKeys(start[:minLen], end[:minLen])
 	if err != nil {
 		return true
 	}
 	if cmp > 0 {
 		return true
 	}
-	if cmp == 0 && len(kr.Start.Key) == len(kr.End.Key) && (!kr.Start.Inclusive || !kr.End.Inclusive) {
+	if cmp == 0 && len(start) == len(end) && (!kr.Start.Inclusive() || !kr.End.Inclusive()) {
 		return true
 	}
 	return false
 }
 
-func keyInRange(key []datum.Value, kr access.KeyRange) (bool, error) {
-	if !kr.Start.Unbounded {
-		cmp, err := compareKeyPrefix(key, kr.Start.Key)
+func keyInRange(key []datum.Value, kr access.KeyRange, start, end []datum.Value) (bool, error) {
+	if !kr.Start.IsUnbounded() {
+		cmp, err := compareKeyPrefix(key, start)
 		if err != nil {
 			return false, err
 		}
-		if cmp < 0 || (cmp == 0 && !kr.Start.Inclusive) {
+		if cmp < 0 || (cmp == 0 && !kr.Start.Inclusive()) {
 			return false, nil
 		}
 	}
-	if !kr.End.Unbounded {
-		cmp, err := compareKeyPrefix(key, kr.End.Key)
+	if !kr.End.IsUnbounded() {
+		cmp, err := compareKeyPrefix(key, end)
 		if err != nil {
 			return false, err
 		}
-		if cmp > 0 || (cmp == 0 && !kr.End.Inclusive) {
+		if cmp > 0 || (cmp == 0 && !kr.End.Inclusive()) {
 			return false, nil
 		}
 	}
@@ -463,8 +464,8 @@ func compareKeys(a, b []datum.Value) (int, error) {
 func compareValues(a, b datum.Value) (int, error) {
 	av := normalizeValue(a)
 	bv := normalizeValue(b)
-	aNull := av.IsNil || av.Type == datum.TypeNull
-	bNull := bv.IsNil || bv.Type == datum.TypeNull
+	aNull := av.IsNull()
+	bNull := bv.IsNull()
 	if aNull && bNull {
 		return 0, nil
 	}
@@ -517,7 +518,7 @@ func compareValues(a, b datum.Value) (int, error) {
 
 func hasNullValue(vals []datum.Value) bool {
 	for _, val := range vals {
-		if val.IsNil || val.Type == datum.TypeNull {
+		if val.IsNull() {
 			return true
 		}
 	}

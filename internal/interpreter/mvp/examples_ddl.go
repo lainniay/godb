@@ -50,19 +50,19 @@ func (i *Interpreter) registerDDL() {
 }
 
 func buildBegin(catalog access.CatalogView) (plan.Statement, error) {
-	return plan.TransactionControl{
+	return &plan.TransactionControl{
 		Action: plan.TxnBegin,
 	}, nil
 }
 
 func buildCommit(catalog access.CatalogView) (plan.Statement, error) {
-	return plan.TransactionControl{
+	return &plan.TransactionControl{
 		Action: plan.TxnCommit,
 	}, nil
 }
 
 func buildRollback(catalog access.CatalogView) (plan.Statement, error) {
-	return plan.TransactionControl{
+	return &plan.TransactionControl{
 		Action: plan.TxnRollback,
 	}, nil
 }
@@ -171,9 +171,8 @@ func buildAlterAddGrade(catalog access.CatalogView) (plan.Statement, error) {
 	}
 	return &plan.AlterTablePlan{
 		TableID: tbl.ID,
-		Action: access.AlterAction{
-			Kind: access.AlterAddColumn,
-			Column: &access.ColumnSchema{
+		Action: &access.AddColumnAction{
+			Column: access.ColumnSchema{
 				Name: "grade",
 				Type: datum.TypeText,
 			},
@@ -189,9 +188,8 @@ func buildAlterAddActiveDefault(catalog access.CatalogView) (plan.Statement, err
 	defTrue := datum.BoolValue(true)
 	return &plan.AlterTablePlan{
 		TableID: tbl.ID,
-		Action: access.AlterAction{
-			Kind: access.AlterAddColumn,
-			Column: &access.ColumnSchema{
+		Action: &access.AddColumnAction{
+			Column: access.ColumnSchema{
 				Name:    "active",
 				Type:    datum.TypeBool,
 				NotNull: true,
@@ -208,8 +206,7 @@ func buildAlterRenameGradeToLevel(catalog access.CatalogView) (plan.Statement, e
 	}
 	return &plan.AlterTablePlan{
 		TableID: tbl.ID,
-		Action: access.AlterAction{
-			Kind:       access.AlterRenameColumn,
+		Action: &access.RenameColumnAction{
 			ColumnName: "grade",
 			NewName:    "level",
 		},
@@ -223,8 +220,7 @@ func buildAlterDropLevel(catalog access.CatalogView) (plan.Statement, error) {
 	}
 	return &plan.AlterTablePlan{
 		TableID: tbl.ID,
-		Action: access.AlterAction{
-			Kind:       access.AlterDropColumn,
+		Action: &access.DropColumnAction{
 			ColumnName: "level",
 		},
 	}, nil
@@ -237,8 +233,7 @@ func buildAlterRenameStudentsToPupil(catalog access.CatalogView) (plan.Statement
 	}
 	return &plan.AlterTablePlan{
 		TableID: tbl.ID,
-		Action: access.AlterAction{
-			Kind:    access.AlterRenameTable,
+		Action: &access.RenameTableAction{
 			NewName: "pupils",
 		},
 	}, nil
