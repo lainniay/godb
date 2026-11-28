@@ -19,7 +19,7 @@ type checkpointSnapshot struct {
 	wal   *os.File
 }
 
-// Checkpoint 将调用时已提交的变更刷入主文件
+// Checkpoint 将不晚于最老活动快照的已提交变更刷入主文件，水位未推进时直接返回
 func (a *Arena) Checkpoint() error {
 	if a.stop == nil {
 		return dberr.ErrArenaClosed
@@ -60,8 +60,8 @@ func (a *Arena) snapshotCheckpoint(closing bool) (checkpointSnapshot, bool, erro
 	a.wal.mu.RLock()
 	defer a.wal.mu.RUnlock()
 	var empty checkpointSnapshot
-	if a.wal.broken {
-		return empty, false, dberr.ErrCommitUncertain
+	if failure := a.wal.failure.Load(); failure != nil {
+		return empty, false, failure.err
 	}
 	target := a.wal.committed.lsn
 	if !closing {
@@ -88,9 +88,6 @@ func (a *Arena) snapshotCheckpoint(closing bool) (checkpointSnapshot, bool, erro
 func (a *Arena) checkpoint(closing bool) error {
 	snap, needed, err := a.snapshotCheckpoint(closing)
 	if err != nil {
-		if closing {
-			return nil
-		}
 		return err
 	}
 	if !needed {
@@ -246,11 +243,10 @@ func (a *Arena) rotateCheckpoint(snap checkpointSnapshot) error {
 		a.wal.writeMu.Lock()
 		a.wal.mu.RLock()
 		end = a.wal.end
-		broken := a.wal.broken
 		a.wal.mu.RUnlock()
-		if broken {
+		if failure := a.wal.failure.Load(); failure != nil {
 			a.wal.writeMu.Unlock()
-			return dberr.ErrCommitUncertain
+			return failure.err
 		}
 		if end-copied <= 1<<20 {
 			break
@@ -279,15 +275,14 @@ func (a *Arena) rotateCheckpoint(snap checkpointSnapshot) error {
 		current, statErr := os.Stat(path)
 		replacement, infoErr := next.Stat()
 		if statErr != nil || infoErr != nil {
-			a.markWALBroken()
-			return errors.Join(renameErr, statErr, infoErr)
+			return a.wal.markBroken(errors.Join(renameErr, statErr, infoErr))
 		}
 		if !os.SameFile(current, replacement) {
 			old, oldErr := snap.wal.Stat()
 			if oldErr != nil || !os.SameFile(current, old) {
-				a.markWALBroken()
+				return a.wal.markBroken(errors.Join(renameErr, oldErr))
 			}
-			return errors.Join(renameErr, oldErr)
+			return renameErr
 		}
 	}
 	installed = true

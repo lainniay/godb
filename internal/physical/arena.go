@@ -77,7 +77,6 @@ type Arena struct {
 	flushCh    chan *flushRequest
 	flushStop  chan struct{}
 	flushDone  chan struct{}
-	flushErr   error
 	syncWAL    func(*os.File) error
 
 	opts      Options
@@ -103,9 +102,13 @@ type walStore struct {
 	super          superblock
 	diskGen        uint64
 	needsDir       bool
-	broken         bool
+	failure        atomic.Pointer[walFailure]
 	flushBatches   uint64
 	flushedCommits uint64
+}
+
+type walFailure struct {
+	err error
 }
 
 type stagedState struct {
@@ -442,11 +445,8 @@ func (a *Arena) CommitAsync() (<-chan error, error) {
 	if a.closed || a.stop == nil {
 		return nil, dberr.ErrArenaClosed
 	}
-	a.wal.mu.RLock()
-	broken := a.wal.broken
-	a.wal.mu.RUnlock()
-	if broken {
-		return nil, dberr.ErrCommitUncertain
+	if failure := a.wal.failure.Load(); failure != nil {
+		return nil, failure.err
 	}
 	a.pruneStagedPages()
 	if len(a.pending) == 0 && len(a.before) == 0 {
@@ -560,10 +560,14 @@ func truncateWAL(wal *os.File, end int64) error {
 	return wal.Sync()
 }
 
-func (a *Arena) markWALBroken() {
-	a.wal.mu.Lock()
-	a.wal.broken = true
-	a.wal.mu.Unlock()
+func (w *walStore) markBroken(cause error) error {
+	failure := &walFailure{
+		err: errors.Join(dberr.ErrCommitUncertain, cause),
+	}
+	if w.failure.CompareAndSwap(nil, failure) {
+		return failure.err
+	}
+	return w.failure.Load().err
 }
 
 func (a *Arena) signalCheckpointLocked() {
@@ -621,7 +625,7 @@ func (a *Arena) finishClose() error {
 	a.wal.mu.Lock()
 	defer a.wal.mu.Unlock()
 	defer close(a.closeDone)
-	err := errors.Join(a.flushErr, a.ckptError)
+	err := a.ckptError
 	if a.wal.file != nil {
 		err = errors.Join(err, a.wal.file.Close())
 	}

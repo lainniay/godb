@@ -3,8 +3,6 @@ package physical
 import (
 	"errors"
 	"time"
-
-	"github.com/lainniay/godb/internal/dberr"
 )
 
 type flushRequest struct {
@@ -36,11 +34,9 @@ func (a *Arena) runWALFlusher() {
 			}
 		}
 		batch = a.collectFlushBatch(append(batch[:0], first))
-		if a.flushErr == nil {
-			a.flushErr = a.flushBatch(batch)
-		}
+		err := a.flushBatch(batch)
 		for _, req := range batch {
-			req.done <- a.flushErr
+			req.done <- err
 			close(req.done)
 		}
 		clear(batch)
@@ -50,7 +46,7 @@ func (a *Arena) runWALFlusher() {
 func (a *Arena) collectFlushBatch(batch []*flushRequest) []*flushRequest {
 	batch = a.drainFlushBatch(batch)
 	limit, delay := a.opts.GroupCommitMaxBatch, a.opts.GroupCommitDelay
-	if len(batch) == limit || delay == 0 || a.flushErr != nil {
+	if len(batch) == limit || delay == 0 || a.wal.failure.Load() != nil {
 		return batch
 	}
 	timer := time.NewTimer(delay)
@@ -85,14 +81,14 @@ func (a *Arena) flushBatch(batch []*flushRequest) error {
 	defer a.wal.writeMu.Unlock()
 	a.wal.mu.RLock()
 	wal, start := a.wal.file, a.wal.end
-	lsn, broken, needsDir := a.wal.committed.lsn, a.wal.broken, a.wal.needsDir
+	lsn, needsDir := a.wal.committed.lsn, a.wal.needsDir
 	a.wal.mu.RUnlock()
-	if broken {
-		return dberr.ErrCommitUncertain
+	if failure := a.wal.failure.Load(); failure != nil {
+		return failure.err
 	}
 	if needsDir {
 		if err := a.syncWALDirectory(); err != nil {
-			return a.failWALFlush(err)
+			return a.wal.markBroken(err)
 		}
 	}
 	current := walState{
@@ -108,7 +104,7 @@ func (a *Arena) flushBatch(batch []*flushRequest) error {
 		}
 		offsets, end, err := appendWALFrame(wal, a.pageSize, current, req.pageCount, req.removed, req.added, req.dirty)
 		if err != nil {
-			return a.failWALFlush(errors.Join(err, truncateWAL(wal, start)))
+			return a.wal.markBroken(errors.Join(err, truncateWAL(wal, start)))
 		}
 		frames[i] = appendedFrame{
 			offsets: offsets,
@@ -117,15 +113,10 @@ func (a *Arena) flushBatch(batch []*flushRequest) error {
 		current.lsn, current.end = req.lsn, end
 	}
 	if err := a.syncWAL(wal); err != nil {
-		return a.failWALFlush(err)
+		return a.wal.markBroken(err)
 	}
 	a.publishFlushBatch(batch, frames)
 	return nil
-}
-
-func (a *Arena) failWALFlush(err error) error {
-	a.markWALBroken()
-	return errors.Join(dberr.ErrCommitUncertain, err)
 }
 
 func (a *Arena) publishFlushBatch(batch []*flushRequest, frames []appendedFrame) {

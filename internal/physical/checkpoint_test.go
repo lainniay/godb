@@ -389,3 +389,40 @@ func TestClosedArenaRecoversWithEitherSuperblock(t *testing.T) {
 		checkCommittedPages(t, clone, "data")
 	}
 }
+
+func TestCloseReportsBackgroundRotationFailure(t *testing.T) {
+	a, path := checkpointArena(t, Options{
+		DisableAutoCheckpoint: true,
+	})
+	page := allocPage(t, a)
+	commitSnapshotPage(t, a, page, "data")
+	walPath := path + "-wal"
+	if err := os.Rename(walPath, walPath+".original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(walPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a.trigger <- struct{}{}
+	for deadline := time.Now().Add(5 * time.Second); a.wal.failure.Load() == nil; {
+		if time.Now().After(deadline) {
+			t.Fatal("background rotation did not report a fatal WAL error")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := os.Remove(walPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(walPath+".original", walPath); err != nil {
+		t.Fatal(err)
+	}
+	err := a.Close()
+	var renameErr *os.LinkError
+	if !errors.Is(err, dberr.ErrCommitUncertain) || !errors.As(err, &renameErr) || renameErr.Op != "rename" {
+		t.Fatalf("Close lost the rotation error: %v", err)
+	}
+	if _, err := os.Stat(walPath); err != nil {
+		t.Fatalf("original WAL unavailable for recovery: %v", err)
+	}
+	checkCommittedPages(t, path, "data")
+}
