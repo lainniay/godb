@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"maps"
 	"math"
@@ -13,10 +14,26 @@ import (
 )
 
 const (
-	headerMagic   = "GODB"
-	headerVersion = 1
-	headerSize    = 24
+	headerMagic    = "GODB"
+	headerVersion  = 1
+	superblockSize = 64
+	headerSize     = 2 * superblockSize
 )
+
+type pageSet map[PageID]struct{}
+
+func (pages pageSet) contains(id PageID) bool {
+	_, ok := pages[id]
+	return ok
+}
+
+type superblock struct {
+	pageSize      uint64
+	pageCount     uint64
+	freeCount     uint64
+	checkpointLSN uint64
+	generation    uint64
+}
 
 func validatePageSize(pageSize uint64) error {
 	if pageSize == 0 || pageSize > math.MaxInt {
@@ -25,72 +42,130 @@ func validatePageSize(pageSize uint64) error {
 	return nil
 }
 
-func encodeHeader(pageSize, freeCount uint64) [headerSize]byte {
-	var header [headerSize]byte
-	copy(header[:4], headerMagic)
-	binary.BigEndian.PutUint32(header[4:8], headerVersion)
-	binary.BigEndian.PutUint64(header[8:16], pageSize)
-	binary.BigEndian.PutUint64(header[16:], freeCount)
-	return header
+func pageOffset(id PageID, pageSize uint64) int64 {
+	return headerSize + int64(id)*int64(pageSize)
 }
 
-func readHeader(file *os.File) (pageSize, freeCount uint64, err error) {
+func checkedLayoutSize(pageSize, pageCount, freeCount uint64) (int64, error) {
+	if pageCount > (math.MaxInt64-headerSize)/pageSize {
+		return 0, errors.New("arena pages exceed file offset limit")
+	}
+	if freeCount > pageCount {
+		return 0, errors.New("too many free pages")
+	}
+	end := pageOffset(PageID(pageCount), pageSize)
+	if freeCount > uint64(math.MaxInt64-end)/8 {
+		return 0, errors.New("arena free list exceeds file offset limit")
+	}
+	return end + int64(freeCount)*8, nil
+}
+
+func encodeSuperblock(block superblock) [superblockSize]byte {
+	var slot [superblockSize]byte
+	copy(slot[:4], headerMagic)
+	binary.BigEndian.PutUint32(slot[4:8], headerVersion)
+	binary.BigEndian.PutUint64(slot[8:16], block.pageSize)
+	binary.BigEndian.PutUint64(slot[16:24], block.pageCount)
+	binary.BigEndian.PutUint64(slot[24:32], block.freeCount)
+	binary.BigEndian.PutUint64(slot[32:40], block.checkpointLSN)
+	binary.BigEndian.PutUint64(slot[40:48], block.generation)
+	binary.BigEndian.PutUint32(slot[60:], crc32.ChecksumIEEE(slot[:60]))
+	return slot
+}
+
+func decodeSuperblock(slot []byte, index uint64) (superblock, error) {
+	var empty superblock
+	if string(slot[:4]) != headerMagic {
+		return empty, errors.New("invalid arena superblock signature")
+	}
+	if version := binary.BigEndian.Uint32(slot[4:8]); version != headerVersion {
+		return empty, fmt.Errorf("unsupported arena version %d", version)
+	}
+	if binary.BigEndian.Uint32(slot[60:]) != crc32.ChecksumIEEE(slot[:60]) {
+		return empty, errors.New("invalid arena superblock checksum")
+	}
+	block := superblock{
+		pageSize:      binary.BigEndian.Uint64(slot[8:16]),
+		pageCount:     binary.BigEndian.Uint64(slot[16:24]),
+		freeCount:     binary.BigEndian.Uint64(slot[24:32]),
+		checkpointLSN: binary.BigEndian.Uint64(slot[32:40]),
+		generation:    binary.BigEndian.Uint64(slot[40:48]),
+	}
+	if block.generation == 0 || block.generation%2 != index {
+		return empty, errors.New("invalid arena superblock generation")
+	}
+	if err := validatePageSize(block.pageSize); err != nil {
+		return empty, err
+	}
+	if _, err := checkedLayoutSize(block.pageSize, block.pageCount, block.freeCount); err != nil {
+		return empty, err
+	}
+	return block, nil
+}
+
+func readSuperblock(file *os.File) (superblock, error) {
+	var empty superblock
 	var header [headerSize]byte
 	if _, err := file.ReadAt(header[:], 0); err != nil {
-		return 0, 0, fmt.Errorf("read arena header: %w", err)
+		return empty, fmt.Errorf("read arena superblocks: %w", err)
 	}
-	if string(header[:4]) != headerMagic {
-		return 0, 0, errors.New("invalid arena header signature")
+	first, firstErr := decodeSuperblock(header[:superblockSize], 0)
+	second, secondErr := decodeSuperblock(header[superblockSize:], 1)
+	switch {
+	case firstErr != nil && secondErr != nil:
+		return empty, errors.Join(firstErr, secondErr)
+	case firstErr != nil:
+		return second, nil
+	case secondErr != nil || first.generation >= second.generation:
+		return first, nil
+	default:
+		return second, nil
 	}
-	version := binary.BigEndian.Uint32(header[4:8])
-	if version != headerVersion {
-		return 0, 0, fmt.Errorf("unsupported arena version %d", version)
-	}
-	pageSize = binary.BigEndian.Uint64(header[8:16])
-	if err := validatePageSize(pageSize); err != nil {
-		return 0, 0, err
-	}
-	return pageSize, binary.BigEndian.Uint64(header[16:]), nil
 }
 
-func readPageLayout(file *os.File, fileSize int64, pageSize, freeCount uint64) (uint64, map[PageID]bool, error) {
-	if fileSize < headerSize || freeCount > uint64(fileSize-headerSize)/8 {
-		return 0, nil, errors.New("invalid arena free list length")
+func writeSuperblock(file *os.File, block superblock) error {
+	if block.generation == 0 {
+		return errors.New("arena superblock generation exhausted")
 	}
-	dataSize := fileSize - headerSize - int64(freeCount)*8
-	if dataSize%int64(pageSize) != 0 {
-		return 0, nil, errors.New("invalid arena data length")
+	slot := encodeSuperblock(block)
+	_, err := file.WriteAt(slot[:], int64(block.generation%2)*superblockSize)
+	return err
+}
+
+func readFreeList(file *os.File, block superblock) (pageSet, error) {
+	dataEnd := pageOffset(PageID(block.pageCount), block.pageSize)
+	freeSize := int64(block.freeCount) * 8
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
 	}
-	count := uint64(dataSize) / pageSize
-	if freeCount > count {
-		return 0, nil, errors.New("too many free pages")
+	if info.Size() != dataEnd+freeSize {
+		return nil, errors.New("invalid arena data length")
 	}
-	free := make(map[PageID]bool)
-	if freeCount > 0 {
-		reader := bufio.NewReader(io.NewSectionReader(file, headerSize+dataSize, int64(freeCount)*8))
-		var entry [8]byte
-		for range freeCount {
-			if _, err := io.ReadFull(reader, entry[:]); err != nil {
-				return 0, nil, err
-			}
-			id := PageID(binary.BigEndian.Uint64(entry[:]))
-			if uint64(id) >= count || free[id] {
-				return 0, nil, errors.New("invalid page ID in arena free list")
-			}
-			free[id] = true
+
+	free := make(pageSet)
+	var previous PageID
+	reader := bufio.NewReader(io.NewSectionReader(file, dataEnd, freeSize))
+	var entry [8]byte
+	for i := range block.freeCount {
+		if _, err := io.ReadFull(reader, entry[:]); err != nil {
+			return nil, err
 		}
+		id := PageID(binary.BigEndian.Uint64(entry[:]))
+		if uint64(id) >= block.pageCount || (i > 0 && id <= previous) {
+			return nil, errors.New("invalid page ID in arena free list")
+		}
+		free[id] = struct{}{}
+		previous = id
 	}
-	return count, free, nil
+	return free, nil
 }
 
-func writeFreeList(snapshot *os.File, offset int64, free map[PageID]bool) error {
+func writeFreeList(file *os.File, offset int64, free pageSet) error {
 	if len(free) == 0 {
 		return nil
 	}
-	if uint64(len(free)) > uint64(math.MaxInt64-offset)/8 {
-		return errors.New("arena free list exceeds file offset limit")
-	}
-	writer := bufio.NewWriter(io.NewOffsetWriter(snapshot, offset))
+	writer := bufio.NewWriter(io.NewOffsetWriter(file, offset))
 	var entry [8]byte
 	for _, id := range slices.Sorted(maps.Keys(free)) {
 		binary.BigEndian.PutUint64(entry[:], uint64(id))
