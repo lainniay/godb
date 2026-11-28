@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -85,6 +86,56 @@ func BenchmarkArenaSinglePageCommit(b *testing.B) {
 				file.Close()
 				file = next
 			}
+		})
+	}
+}
+
+func BenchmarkArenaGroupCommit(b *testing.B) {
+	for _, workers := range []int{1, 8, 32, 64} {
+		b.Run(fmt.Sprintf("%dWriters", workers), func(b *testing.B) {
+			a, pages, _ := seedBenchmarkArena(b, 1000, Options{
+				DisableAutoCheckpoint: true,
+			})
+			before := a.Stats()
+			var writer sync.Mutex
+			var wg sync.WaitGroup
+			b.ReportAllocs()
+			b.ResetTimer()
+			for worker := range workers {
+				wg.Go(func() {
+					page := pages[worker]
+					data := make([]byte, benchmarkPageSize)
+					for i := worker; i < b.N; i += workers {
+						data[0]++
+						writer.Lock()
+						if err := page.Write(data); err != nil {
+							writer.Unlock()
+							b.Error(err)
+							return
+						}
+						done, err := a.CommitAsync()
+						writer.Unlock()
+						if err != nil {
+							b.Error(err)
+							return
+						}
+						if err := <-done; err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				})
+			}
+			wg.Wait()
+			b.StopTimer()
+			after := a.Stats()
+			commits := after.FlushedCommits - before.FlushedCommits
+			batches := after.FlushBatches - before.FlushBatches
+			if commits != uint64(b.N) || batches == 0 {
+				b.Fatalf("flushed %d commits in %d batches, want %d commits", commits, batches, b.N)
+			}
+			b.ReportMetric(float64(commits)/b.Elapsed().Seconds(), "commits/s")
+			b.ReportMetric(float64(commits)/float64(batches), "commits/fsync")
 		})
 	}
 }
@@ -193,7 +244,9 @@ func BenchmarkBufferPoolRead(b *testing.B) {
 			var data [pageSize]byte
 			for id := range pageCount {
 				data[0] = byte(id)
-				pool.put(PageID(id), data[:])
+				pool.put(cacheKey{
+					id: PageID(id),
+				}, data[:])
 			}
 
 			var workers atomic.Uint64
@@ -204,7 +257,9 @@ func BenchmarkBufferPoolRead(b *testing.B) {
 				for pb.Next() {
 					id := PageID(cursor % pageCount)
 					cursor += 97
-					got, ok := pool.get(id)
+					got, ok := pool.get(cacheKey{
+						id: id,
+					})
 					if !ok || len(got) != pageSize || got[0] != byte(id) {
 						b.Errorf("read page %d: hit=%v, data=%x", id, ok, got)
 						return
@@ -213,6 +268,172 @@ func BenchmarkBufferPoolRead(b *testing.B) {
 			})
 			b.StopTimer()
 			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "reads/s")
+		})
+	}
+}
+
+func BenchmarkArenaSnapshotRead(b *testing.B) {
+	for _, config := range []struct {
+		name       string
+		withWriter bool
+	}{
+		{
+			name: "Readers",
+		},
+		{
+			name:       "ReadersWithWriter",
+			withWriter: true,
+		},
+	} {
+		b.Run(config.name, func(b *testing.B) {
+			a, pages, _ := seedBenchmarkArena(b, 256, Options{
+				WALCheckpointBytes:     256 * 1024,
+				DisableTimerCheckpoint: true,
+			})
+			stop := make(chan struct{})
+			var writer sync.WaitGroup
+			var workerIDs, commits atomic.Uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			if config.withWriter {
+				writer.Go(func() {
+					page := pages[0]
+					data := make([]byte, benchmarkPageSize)
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						data[0]++
+						if err := page.Write(data); err != nil {
+							b.Error(err)
+							return
+						}
+						if err := a.Commit(); err != nil {
+							b.Error(err)
+							return
+						}
+						commits.Add(1)
+					}
+				})
+			}
+			b.RunParallel(func(pb *testing.PB) {
+				cursor := workerIDs.Add(1)
+				var snap *Snapshot
+				defer func() {
+					if snap != nil {
+						if err := snap.Close(); err != nil {
+							b.Error(err)
+						}
+					}
+				}()
+				for reads := 0; pb.Next(); reads++ {
+					if reads%128 == 0 {
+						if snap != nil {
+							if err := snap.Close(); err != nil {
+								b.Error(err)
+								return
+							}
+						}
+						var err error
+						snap, err = a.Snapshot()
+						if err != nil {
+							b.Error(err)
+							return
+						}
+					}
+					id := pages[cursor%uint64(len(pages))].ID()
+					cursor += 97
+					page, err := snap.Page(id)
+					if err != nil {
+						b.Error(err)
+						return
+					}
+					data, err := page.Read()
+					if err != nil || len(data) != benchmarkPageSize {
+						b.Errorf("snapshot read page %d: got %d bytes, err %v", id, len(data), err)
+						return
+					}
+				}
+			})
+			b.StopTimer()
+			close(stop)
+			writer.Wait()
+			elapsed := b.Elapsed().Seconds()
+			b.ReportMetric(float64(b.N)/elapsed, "reads/s")
+			if config.withWriter {
+				b.ReportMetric(float64(commits.Load())/elapsed, "commits/s")
+			}
+		})
+	}
+}
+
+func BenchmarkSnapshotPageHistory(b *testing.B) {
+	for _, count := range []int{1, 128, 1024} {
+		b.Run(fmt.Sprintf("%dFrames", count), func(b *testing.B) {
+			a, pages, _ := seedBenchmarkArena(b, 2, Options{
+				DisableAutoCheckpoint: true,
+			})
+			snapshot, err := a.Snapshot()
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer snapshot.Close()
+			done := make([]<-chan error, count)
+			for i := range count {
+				if err := pages[1].Write([]byte{byte(i)}); err != nil {
+					b.Fatal(err)
+				}
+				done[i], err = a.CommitAsync()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			for _, result := range done {
+				if err := <-result; err != nil {
+					b.Fatal(err)
+				}
+			}
+			id := pages[0].ID()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := snapshot.Page(id); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCommitAsyncBacklog(b *testing.B) {
+	for _, count := range []int{1, 128, 1024} {
+		b.Run(fmt.Sprintf("%dStagedPages", count), func(b *testing.B) {
+			a, pages, _ := seedBenchmarkArena(b, count, Options{
+				DisableAutoCheckpoint: true,
+			})
+			for _, page := range pages {
+				if err := page.Write([]byte{1}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			a.wal.writeMu.Lock()
+			done, err := a.CommitAsync()
+			if err != nil {
+				a.wal.writeMu.Unlock()
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := a.CommitAsync(); err != nil {
+					a.wal.writeMu.Unlock()
+					b.Fatal(err)
+				}
+			}
+			a.wal.writeMu.Unlock()
+			if err := <-done; err != nil {
+				b.Fatal(err)
+			}
 		})
 	}
 }

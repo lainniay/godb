@@ -13,8 +13,8 @@ import (
 const (
 	rowKeySize        = 8
 	pageIDSize        = 8
-	nodeHeaderSize    = 1 + 1 + 2      // 节点类型、标志位、条目数
-	leafEntryOverhead = rowKeySize + 2 // 行长占两个字节
+	nodeHeaderSize    = 1 + 1 + 2 // 节点类型、标志位、条目数
+	leafEntryOverhead = rowKeySize + 2
 	leafCapacity      = pageSize - nodeHeaderSize - pageIDSize
 	minLeafUsage      = (leafCapacity + 1) / 2
 	maxChildren       = (pageSize - nodeHeaderSize + rowKeySize) / (pageIDSize + rowKeySize)
@@ -385,8 +385,8 @@ func decodeNode(pageID physical.PageID, page []byte) (node, error) {
 		if n.firstChild == pageID {
 			return nil, fmt.Errorf("invalid child page ID %d", n.firstChild)
 		}
-		seen := make(map[physical.PageID]bool, count+1)
-		seen[n.firstChild] = true
+		seen := make(map[physical.PageID]struct{}, count+1)
+		seen[n.firstChild] = struct{}{}
 		for i := range n.entries {
 			entry := &n.entries[i]
 			entry.key = TreeKey(body[:rowKeySize])
@@ -394,10 +394,10 @@ func decodeNode(pageID physical.PageID, page []byte) (node, error) {
 				return nil, errors.New("node keys must be strictly increasing")
 			}
 			entry.child = physical.PageID(binary.BigEndian.Uint64(body[rowKeySize:]))
-			if entry.child == pageID || seen[entry.child] {
+			if _, duplicate := seen[entry.child]; entry.child == pageID || duplicate {
 				return nil, fmt.Errorf("invalid child page ID %d", entry.child)
 			}
-			seen[entry.child] = true
+			seen[entry.child] = struct{}{}
 			body = body[rowKeySize+pageIDSize:]
 		}
 		return n, nil

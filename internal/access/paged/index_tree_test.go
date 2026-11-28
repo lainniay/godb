@@ -346,3 +346,31 @@ func TestIndexDeleteCanSplitParent(t *testing.T) {
 	}
 	assertIndexKeys(t, tree, nil, nil, nil)
 }
+
+func TestIndexSplitChecksParentSlotBeforeAlloc(t *testing.T) {
+	_, arena, tree := newTestIndexTree(t)
+	leaf := &indexLeafNode{
+		keys: []indexKey{
+			[]byte("left"),
+			[]byte("right"),
+		},
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("invalid parent slot did not panic")
+			}
+		}()
+		_ = tree.splitPages(indexTreeStep[physical.Page]{
+			branch: &indexInternalNode{},
+			child:  1,
+		}, tree.root, leaf)
+	}()
+	if len(leaf.keys) != 2 || leaf.hasNextLeaf {
+		t.Fatal("invalid parent slot changed the child")
+	}
+	page, err := arena.Alloc()
+	if err != nil || page.ID() != tree.RootPageID()+1 {
+		t.Fatalf("invalid parent slot consumed a page: next=%d, err=%v", page.ID(), err)
+	}
+}

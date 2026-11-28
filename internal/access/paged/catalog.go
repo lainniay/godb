@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 
 	"github.com/lainniay/godb/internal/access"
@@ -51,16 +52,30 @@ func tableMetaKey(id access.TableID) TreeKey {
 }
 
 func encodeTableMeta(m tableMeta) ([]byte, error) {
-	data, err := EncodeTableSchema(m.tableSchema())
-	if err != nil {
+	w := binaryWriter{
+		data: make([]byte, 0),
+	}
+	if err := w.tableMeta(m); err != nil {
 		return nil, err
 	}
-	data = binary.BigEndian.AppendUint32(data, uint32(m.nextColumnID))
-	data = binary.BigEndian.AppendUint64(data, m.nextRowID)
-	for _, index := range m.indexes {
-		data = binary.BigEndian.AppendUint64(data, uint64(index.root))
+	return w.data, nil
+}
+
+func (w *binaryWriter) tableMeta(m tableMeta) error {
+	if err := w.tableHeader(m.id, m.version, m.name, m.columns, len(m.indexes)); err != nil {
+		return err
 	}
-	return data, nil
+	for _, index := range m.indexes {
+		if err := w.index(index.schema); err != nil {
+			return err
+		}
+	}
+	w.uint32(uint32(m.nextColumnID))
+	w.uint64(m.nextRowID)
+	for _, index := range m.indexes {
+		w.uint64(uint64(index.root))
+	}
+	return nil
 }
 
 func decodeTableMeta(key TreeKey, data []byte) (tableMeta, error) {
@@ -107,38 +122,38 @@ func (m tableMeta) checkReferences() error {
 	if m.id == 0 || m.id > maxTableID || m.version == 0 {
 		return fmt.Errorf("invalid table ID %d or version %d", m.id, m.version)
 	}
-	columns := make(map[access.ColumnID]bool, len(m.columns))
+	columns := make(map[access.ColumnID]struct{}, len(m.columns))
 	for _, c := range m.columns {
-		if c.ID == 0 || c.ID > m.nextColumnID || columns[c.ID] {
+		if _, duplicate := columns[c.ID]; c.ID == 0 || c.ID > m.nextColumnID || duplicate {
 			return fmt.Errorf("invalid column ID %d in table %d", c.ID, m.id)
 		}
-		columns[c.ID] = true
+		columns[c.ID] = struct{}{}
 	}
-	indexes := make(map[access.IndexID]bool, len(m.indexes))
-	roots := make(map[physical.PageID]bool, len(m.indexes))
+	indexes := make(map[access.IndexID]struct{}, len(m.indexes))
+	roots := make(map[physical.PageID]struct{}, len(m.indexes))
 	for _, entry := range m.indexes {
 		index := entry.schema
-		if index.TableID != m.id || index.ID == 0 || indexes[index.ID] {
+		if _, duplicate := indexes[index.ID]; index.TableID != m.id || index.ID == 0 || duplicate {
 			return fmt.Errorf("invalid index ID %d or owner %d in table %d", index.ID, index.TableID, m.id)
 		}
-		indexes[index.ID] = true
+		indexes[index.ID] = struct{}{}
 		root := entry.root
-		if root == 0 || roots[root] {
+		if _, duplicate := roots[root]; root == 0 || duplicate {
 			return fmt.Errorf("invalid root page %d for index %d", root, index.ID)
 		}
-		roots[root] = true
+		roots[root] = struct{}{}
 		if len(index.ColumnIDs) == 0 {
 			return fmt.Errorf("index %d has no columns", index.ID)
 		}
-		used := make(map[access.ColumnID]bool, len(index.ColumnIDs))
+		used := make(map[access.ColumnID]struct{}, len(index.ColumnIDs))
 		for _, id := range index.ColumnIDs {
-			if !columns[id] {
+			if _, present := columns[id]; !present {
 				return fmt.Errorf("index %d refers to missing column %d", index.ID, id)
 			}
-			if used[id] {
+			if _, duplicate := used[id]; duplicate {
 				return fmt.Errorf("index %d repeats column %d", index.ID, id)
 			}
-			used[id] = true
+			used[id] = struct{}{}
 		}
 	}
 	return nil
@@ -146,9 +161,9 @@ func (m tableMeta) checkReferences() error {
 
 var _ access.CatalogView = (*Database)(nil)
 
-func (db *Database) table(id access.TableID) (tableMeta, error) {
+func (db *readDatabase) table(id access.TableID) (tableMeta, error) {
 	key := tableMetaKey(id)
-	data, found, err := db.schemas.Find(key)
+	data, found, err := db.schemas.find(key)
 	if err == nil && !found {
 		err = dberr.ErrTableNotFound
 	}
@@ -159,8 +174,7 @@ func (db *Database) table(id access.TableID) (tableMeta, error) {
 	return decodeTableMeta(key, data)
 }
 
-// GetTableByID 读取当前批次中的表定义
-func (db *Database) GetTableByID(id access.TableID) (*access.TableSchema, error) {
+func (db *readDatabase) GetTableByID(id access.TableID) (*access.TableSchema, error) {
 	m, err := db.table(id)
 	if err != nil {
 		return nil, err
@@ -168,8 +182,8 @@ func (db *Database) GetTableByID(id access.TableID) (*access.TableSchema, error)
 	return new(m.tableSchema()), nil
 }
 
-// GetTableByName 按表名扫描当前批次的系统 Schema 树
-func (db *Database) GetTableByName(name string) (*access.TableSchema, error) {
+// GetTableByName 按表名扫描当前视图的系统 Schema 树
+func (db *readDatabase) GetTableByName(name string) (*access.TableSchema, error) {
 	for entry, err := range db.schemas.Scan(nil, nil) {
 		if err != nil {
 			return nil, err
@@ -185,8 +199,8 @@ func (db *Database) GetTableByName(name string) (*access.TableSchema, error) {
 	return nil, dberr.ErrTableNotFound
 }
 
-// ListTables 按 TableID 递增顺序返回当前批次可见的表
-func (db *Database) ListTables() ([]*access.TableSchema, error) {
+// ListTables 按 TableID 递增顺序返回当前视图可见的表
+func (db *readDatabase) ListTables() ([]*access.TableSchema, error) {
 	var tables []*access.TableSchema
 	for entry, err := range db.schemas.Scan(nil, nil) {
 		if err != nil {
@@ -203,14 +217,22 @@ func (db *Database) ListTables() ([]*access.TableSchema, error) {
 
 // TableTree 通过两级目录打开表记录树
 func (db *Database) TableTree(id access.TableID) (*BTree, error) {
-	root, found, err := db.directory.lookup(id)
+	root, err := db.tableRoot(id)
 	if err != nil {
 		return nil, err
 	}
-	if !found {
-		return nil, dberr.ErrTableNotFound
-	}
 	return OpenBTree(db.arena, root)
+}
+
+func (db *readDatabase) tableRoot(id access.TableID) (physical.PageID, error) {
+	root, found, err := db.directory.lookup(id)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, dberr.ErrTableNotFound
+	}
+	return root, nil
 }
 
 func (db *Database) saveTable(m tableMeta) error {
@@ -232,18 +254,20 @@ func (db *Database) AllocateRowKey(id access.TableID) (TreeKey, error) {
 	if err != nil {
 		return key, err
 	}
-	return db.allocateRowKey(m)
+	return db.allocateRowKey(&m)
 }
 
-func (db *Database) allocateRowKey(m tableMeta) (TreeKey, error) {
+func (db *Database) allocateRowKey(m *tableMeta) (TreeKey, error) {
 	var key TreeKey
 	if m.nextRowID == math.MaxUint64 {
 		return key, errors.New("row ID space exhausted")
 	}
-	m.nextRowID++
-	if err := db.saveTable(m); err != nil {
+	updated := *m
+	updated.nextRowID++
+	if err := db.saveTable(updated); err != nil {
 		return key, err
 	}
+	m.nextRowID = updated.nextRowID
 	binary.BigEndian.PutUint64(key[:], m.nextRowID)
 	return key, nil
 }
@@ -368,18 +392,21 @@ func (db *Database) CreateTable(spec *access.TableSchema) (*access.TableSchema, 
 }
 
 func checkTableMetaSize(m tableMeta) error {
-	data, err := encodeTableMeta(m)
-	if err != nil {
+	var w binaryWriter
+	if err := w.tableMeta(m); err != nil {
 		return err
 	}
-	return checkRowSize(data)
+	if w.size > leafCapacity-leafEntryOverhead {
+		return fmt.Errorf("schema record length %d exceeds maximum %d: %w", w.size, leafCapacity-leafEntryOverhead, os.ErrInvalid)
+	}
+	return nil
 }
 
 func (db *Database) dropIndexTree(root, recordRoot physical.PageID) error {
 	if root == recordRoot || root == db.schemas.RootPageID() || root == db.directory.root.ID() {
 		return fmt.Errorf("index root aliases reserved page %d", root)
 	}
-	tree, err := OpenIndexTree(db.arena, root)
+	tree, err := openIndexTreeForEdit(db.arena, root)
 	if err != nil {
 		return err
 	}

@@ -37,20 +37,37 @@ func (p Page) Read() ([]byte, error) {
 	if pending, ok := a.pending[p.id]; ok {
 		return a.fullPage(pending), nil
 	}
-	if data, ok := a.pool.get(p.id); ok {
-		return data, nil
+	if a.staged.lsn.Load() != a.durableLSN.Load() {
+		a.stagedMu.RLock()
+		staged, ok := a.stagedPages[p.id]
+		a.stagedMu.RUnlock()
+		if ok {
+			return bytes.Clone(staged.data), nil
+		}
 	}
 	a.wal.mu.RLock()
 	defer a.wal.mu.RUnlock()
+	return a.readCommittedLocked(p.id, a.wal.committed.lsn)
+}
+
+func (a *Arena) readCommittedLocked(id PageID, lsn uint64) ([]byte, error) {
+	verLSN, walOffset := a.wal.lookupVersionLocked(id, lsn)
+	key := cacheKey{
+		id:  id,
+		lsn: verLSN,
+	}
+	if data, ok := a.pool.get(key); ok {
+		return data, nil
+	}
 	data := make([]byte, a.pageSize)
-	file, offset := a.file, pageOffset(p.id, a.pageSize)
-	if walOffset, ok := a.wal.committed.index[p.id]; ok {
+	file, offset := a.file, pageOffset(id, a.pageSize)
+	if verLSN != 0 {
 		file, offset = a.wal.file, walOffset
 	}
 	if _, err := file.ReadAt(data, offset); err != nil {
 		return nil, err
 	}
-	a.pool.put(p.id, data)
+	a.pool.put(key, data)
 	return data, nil
 }
 
@@ -85,7 +102,7 @@ func (p Page) Free() error {
 	a.remember(p.id)
 	a.free[p.id] = struct{}{}
 	delete(a.generations, p.id)
-	a.pending[p.id] = nil
+	delete(a.pending, p.id)
 	for a.pageCount > 0 {
 		tail := PageID(a.pageCount - 1)
 		if !a.free.contains(tail) {

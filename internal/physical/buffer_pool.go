@@ -15,10 +15,15 @@ type bufferPool struct {
 	bypassedMisses atomic.Uint64
 }
 
+type cacheKey struct {
+	id  PageID
+	lsn uint64
+}
+
 type bufferShard struct {
 	mu        sync.Mutex
 	capacity  int
-	entries   map[PageID]*lruEntry
+	entries   map[cacheKey]*lruEntry
 	head      *lruEntry
 	tail      *lruEntry
 	hits      atomic.Uint64
@@ -29,7 +34,7 @@ type bufferShard struct {
 }
 
 type lruEntry struct {
-	id         PageID
+	key        cacheKey
 	data       []byte
 	prev, next *lruEntry
 }
@@ -50,19 +55,19 @@ func newBufferPool(pages, shardCount int) *bufferPool {
 		if i < pages%shardCount {
 			shard.capacity++
 		}
-		shard.entries = make(map[PageID]*lruEntry)
+		shard.entries = make(map[cacheKey]*lruEntry)
 	}
 	return pool
 }
 
-func (p *bufferPool) get(id PageID) ([]byte, bool) {
+func (p *bufferPool) get(key cacheKey) ([]byte, bool) {
 	if len(p.shards) == 0 {
 		p.bypassedMisses.Add(1)
 		return nil, false
 	}
-	shard := &p.shards[id&p.mask]
+	shard := &p.shards[key.id&p.mask]
 	shard.mu.Lock()
-	entry := shard.entries[id]
+	entry := shard.entries[key]
 	if entry == nil {
 		shard.mu.Unlock()
 		shard.misses.Add(1)
@@ -76,27 +81,25 @@ func (p *bufferPool) get(id PageID) ([]byte, bool) {
 	return bytes.Clone(data), true
 }
 
-func (p *bufferPool) put(id PageID, data []byte) {
+func (p *bufferPool) put(key cacheKey, data []byte) {
 	if len(p.shards) == 0 {
 		return
 	}
-	shard := &p.shards[id&p.mask]
-	shard.putOwned(id, bytes.Clone(data))
+	p.shards[key.id&p.mask].putOwned(key, bytes.Clone(data))
 }
 
 // putOwned 接管 data，调用方此后不得修改该切片
-func (p *bufferPool) putOwned(id PageID, data []byte) {
+func (p *bufferPool) putOwned(key cacheKey, data []byte) {
 	if len(p.shards) == 0 {
 		return
 	}
-	shard := &p.shards[id&p.mask]
-	shard.putOwned(id, data)
+	p.shards[key.id&p.mask].putOwned(key, data)
 }
 
-func (s *bufferShard) putOwned(id PageID, data []byte) {
+func (s *bufferShard) putOwned(key cacheKey, data []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if entry := s.entries[id]; entry != nil {
+	if entry := s.entries[key]; entry != nil {
 		entry.data = data
 		s.promote(entry)
 		return
@@ -106,35 +109,75 @@ func (s *bufferShard) putOwned(id PageID, data []byte) {
 		s.evictions.Add(1)
 	}
 	entry := &lruEntry{
-		id:   id,
+		key:  key,
 		data: data,
 	}
-	s.entries[id] = entry
+	s.entries[key] = entry
 	s.pushFront(entry)
 }
 
-func (p *bufferPool) invalidate(id PageID) {
+func (p *bufferPool) promoteToBase(id PageID, versions []pageVersion) {
 	if len(p.shards) == 0 {
 		return
 	}
 	shard := &p.shards[id&p.mask]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	if entry := shard.entries[id]; entry != nil {
-		shard.remove(entry)
+	base := cacheKey{
+		id: id,
+	}
+	shard.invalidate(base)
+	for _, version := range versions[:len(versions)-1] {
+		shard.invalidate(cacheKey{
+			id:  id,
+			lsn: version.lsn,
+		})
+	}
+	flushed := cacheKey{
+		id:  id,
+		lsn: versions[len(versions)-1].lsn,
+	}
+	if entry := shard.entries[flushed]; entry != nil {
+		delete(shard.entries, flushed)
+		entry.key = base
+		shard.entries[base] = entry
 	}
 }
 
-func (p *bufferPool) invalidateFrom(minID PageID) {
+func (p *bufferPool) invalidateVersions(id PageID, versions []pageVersion) {
+	if len(p.shards) == 0 {
+		return
+	}
+	shard := &p.shards[id&p.mask]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	shard.invalidate(cacheKey{
+		id: id,
+	})
+	for _, version := range versions {
+		shard.invalidate(cacheKey{
+			id:  id,
+			lsn: version.lsn,
+		})
+	}
+}
+
+func (p *bufferPool) invalidateBaseFrom(minID PageID) {
 	for i := range p.shards {
 		shard := &p.shards[i]
 		shard.mu.Lock()
-		for id, entry := range shard.entries {
-			if id >= minID {
+		for key, entry := range shard.entries {
+			if key.lsn == 0 && key.id >= minID {
 				shard.remove(entry)
 			}
 		}
 		shard.mu.Unlock()
+	}
+}
+
+func (s *bufferShard) invalidate(key cacheKey) {
+	if entry := s.entries[key]; entry != nil {
+		s.remove(entry)
 	}
 }
 
@@ -181,5 +224,5 @@ func (s *bufferShard) promote(entry *lruEntry) {
 
 func (s *bufferShard) remove(entry *lruEntry) {
 	s.unlink(entry)
-	delete(s.entries, entry.id)
+	delete(s.entries, entry.key)
 }

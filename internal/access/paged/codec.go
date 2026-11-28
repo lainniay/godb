@@ -63,41 +63,78 @@ func (r *binaryReader) finish() error {
 	return nil
 }
 
-func appendCount(dst []byte, n int) ([]byte, error) {
-	if uint64(n) > math.MaxUint32 {
-		return nil, errors.New("length exceeds uint32")
-	}
-	return binary.BigEndian.AppendUint32(dst, uint32(n)), nil
+// data 为 nil 时只计算同一组磁盘字段的总长度
+type binaryWriter struct {
+	data []byte
+	size uint64
 }
 
-func appendText(dst []byte, s string) ([]byte, error) {
-	dst, err := appendCount(dst, len(s))
-	if err != nil {
-		return nil, err
+func (w *binaryWriter) byte(v byte) {
+	if w.data == nil {
+		w.size++
+	} else {
+		w.data = append(w.data, v)
 	}
-	return append(dst, s...), nil
+}
+
+func (w *binaryWriter) uint32(v uint32) {
+	if w.data == nil {
+		w.size += 4
+	} else {
+		w.data = binary.BigEndian.AppendUint32(w.data, v)
+	}
+}
+
+func (w *binaryWriter) uint64(v uint64) {
+	if w.data == nil {
+		w.size += 8
+	} else {
+		w.data = binary.BigEndian.AppendUint64(w.data, v)
+	}
+}
+
+func (w *binaryWriter) count(n int) error {
+	if uint64(n) > math.MaxUint32 {
+		return errors.New("length exceeds uint32")
+	}
+	w.uint32(uint32(n))
+	return nil
+}
+
+func (w *binaryWriter) text(s string) error {
+	if err := w.count(len(s)); err != nil {
+		return err
+	}
+	if w.data == nil {
+		w.size += uint64(len(s))
+	} else {
+		w.data = append(w.data, s...)
+	}
+	return nil
 }
 
 func validColumnType(t datum.DataType) bool {
 	return t >= datum.TypeInt && t <= datum.TypeBool
 }
 
-func appendScalar(dst []byte, v datum.Value) ([]byte, error) {
+func (w *binaryWriter) scalar(v datum.Value) error {
 	switch v.Type {
 	case datum.TypeInt:
-		return binary.BigEndian.AppendUint64(dst, uint64(v.Int)), nil
+		w.uint64(uint64(v.Int))
 	case datum.TypeFloat:
-		return binary.BigEndian.AppendUint64(dst, math.Float64bits(v.Float)), nil
+		w.uint64(math.Float64bits(v.Float))
 	case datum.TypeText:
-		return appendText(dst, v.Text)
+		return w.text(v.Text)
 	case datum.TypeBool:
 		if v.Bool {
-			return append(dst, 1), nil
+			w.byte(1)
+		} else {
+			w.byte(0)
 		}
-		return append(dst, 0), nil
 	default:
 		panic(fmt.Sprintf("invalid scalar type %d", v.Type))
 	}
+	return nil
 }
 
 func (r *binaryReader) scalar(t datum.DataType) (datum.Value, error) {
@@ -131,7 +168,9 @@ func EncodeRow(schema access.TableSchema, row datum.Row) ([]byte, error) {
 	if len(row) != len(schema.Columns) {
 		return nil, dberr.ErrSchemaMismatch
 	}
-	data := make([]byte, (len(row)+7)/8)
+	w := binaryWriter{
+		data: make([]byte, (len(row)+7)/8),
+	}
 	for i, value := range row {
 		column := schema.Columns[i]
 		isNull := value.IsNull()
@@ -139,19 +178,17 @@ func EncodeRow(schema access.TableSchema, row datum.Row) ([]byte, error) {
 			return nil, err
 		}
 		if isNull {
-			data[i/8] |= 1 << (i % 8)
+			w.data[i/8] |= 1 << (i % 8)
 			continue
 		}
 		if value.Type != column.Type {
 			return nil, fmt.Errorf("column %q expects %s, got %s: %w", column.Name, column.Type, value.Type, dberr.ErrTypeMismatch)
 		}
-		var err error
-		data, err = appendScalar(data, value)
-		if err != nil {
+		if err := w.scalar(value); err != nil {
 			return nil, err
 		}
 	}
-	return data, nil
+	return w.data, nil
 }
 
 // DecodeRow 使用编码时的列顺序和类型还原一条记录，拒绝截断、非法位图和尾随数据
@@ -215,33 +252,35 @@ const (
 
 // EncodeTableSchema 按声明顺序编码表、列和索引元数据
 func EncodeTableSchema(s access.TableSchema) ([]byte, error) {
-	data := binary.BigEndian.AppendUint64(nil, uint64(s.ID))
-	data = binary.BigEndian.AppendUint64(data, uint64(s.Version))
-	data, err := appendText(data, s.Name)
-	if err != nil {
-		return nil, err
+	w := binaryWriter{
+		data: make([]byte, 0),
 	}
-	data, err = appendCount(data, len(s.Columns))
-	if err != nil {
-		return nil, err
-	}
-	for _, column := range s.Columns {
-		data, err = appendColumnSchema(data, column)
-		if err != nil {
-			return nil, err
-		}
-	}
-	data, err = appendCount(data, len(s.Indexes))
-	if err != nil {
+	if err := w.tableHeader(s.ID, s.Version, s.Name, s.Columns, len(s.Indexes)); err != nil {
 		return nil, err
 	}
 	for _, index := range s.Indexes {
-		data, err = appendIndexSchema(data, index)
-		if err != nil {
+		if err := w.index(index); err != nil {
 			return nil, err
 		}
 	}
-	return data, nil
+	return w.data, nil
+}
+
+func (w *binaryWriter) tableHeader(id access.TableID, version access.SchemaVersion, name string, columns []access.ColumnSchema, indexes int) error {
+	w.uint64(uint64(id))
+	w.uint64(uint64(version))
+	if err := w.text(name); err != nil {
+		return err
+	}
+	if err := w.count(len(columns)); err != nil {
+		return err
+	}
+	for _, column := range columns {
+		if err := w.column(column); err != nil {
+			return err
+		}
+	}
+	return w.count(indexes)
 }
 
 // DecodeTableSchema 解码完整的表元数据记录
@@ -251,7 +290,13 @@ func DecodeTableSchema(data []byte) (access.TableSchema, error) {
 
 // EncodeColumnSchema 编码列定义，区分缺省默认值和显式 DEFAULT NULL
 func EncodeColumnSchema(column access.ColumnSchema) ([]byte, error) {
-	return appendColumnSchema(nil, column)
+	w := binaryWriter{
+		data: make([]byte, 0),
+	}
+	if err := w.column(column); err != nil {
+		return nil, err
+	}
+	return w.data, nil
 }
 
 // DecodeColumnSchema 解码完整的列元数据记录
@@ -261,7 +306,13 @@ func DecodeColumnSchema(data []byte) (access.ColumnSchema, error) {
 
 // EncodeIndexSchema 编码索引能力和有序列 ID
 func EncodeIndexSchema(index access.IndexSchema) ([]byte, error) {
-	return appendIndexSchema(nil, index)
+	w := binaryWriter{
+		data: make([]byte, 0),
+	}
+	if err := w.index(index); err != nil {
+		return nil, err
+	}
+	return w.data, nil
 }
 
 // DecodeIndexSchema 解码完整的索引元数据记录
@@ -269,14 +320,13 @@ func DecodeIndexSchema(data []byte) (access.IndexSchema, error) {
 	return decodeSchema(data, readIndexSchema)
 }
 
-func appendColumnSchema(dst []byte, column access.ColumnSchema) ([]byte, error) {
+func (w *binaryWriter) column(column access.ColumnSchema) error {
 	if !validColumnType(column.Type) {
-		return nil, fmt.Errorf("invalid column type %d: %w", column.Type, dberr.ErrTypeMismatch)
+		return fmt.Errorf("invalid column type %d: %w", column.Type, dberr.ErrTypeMismatch)
 	}
-	dst = binary.BigEndian.AppendUint32(dst, uint32(column.ID))
-	dst, err := appendText(dst, column.Name)
-	if err != nil {
-		return nil, err
+	w.uint32(uint32(column.ID))
+	if err := w.text(column.Name); err != nil {
+		return err
 	}
 	var flags byte
 	if column.NotNull {
@@ -291,27 +341,27 @@ func appendColumnSchema(dst []byte, column access.ColumnSchema) ([]byte, error) 
 	if column.Default != nil {
 		flags |= columnHasDefault
 	}
-	dst = append(dst, byte(column.Type), flags)
+	w.byte(byte(column.Type))
+	w.byte(flags)
 	if column.Default == nil {
-		return dst, nil
+		return nil
 	}
 	v := *column.Default
-	dst = append(dst, byte(v.Type))
+	w.byte(byte(v.Type))
 	if v.IsNull() {
-		return dst, nil
+		return nil
 	}
 	if v.Type != column.Type {
-		return nil, fmt.Errorf("default type %s for column %q: %w", v.Type, column.Name, dberr.ErrTypeMismatch)
+		return fmt.Errorf("default type %s for column %q: %w", v.Type, column.Name, dberr.ErrTypeMismatch)
 	}
-	return appendScalar(dst, v)
+	return w.scalar(v)
 }
 
-func appendIndexSchema(dst []byte, index access.IndexSchema) ([]byte, error) {
-	dst = binary.BigEndian.AppendUint64(dst, uint64(index.ID))
-	dst = binary.BigEndian.AppendUint64(dst, uint64(index.TableID))
-	dst, err := appendText(dst, index.Name)
-	if err != nil {
-		return nil, err
+func (w *binaryWriter) index(index access.IndexSchema) error {
+	w.uint64(uint64(index.ID))
+	w.uint64(uint64(index.TableID))
+	if err := w.text(index.Name); err != nil {
+		return err
 	}
 	var flags byte
 	if index.Primary {
@@ -329,15 +379,14 @@ func appendIndexSchema(dst []byte, index access.IndexSchema) ([]byte, error) {
 	if index.Capabilities.Unique {
 		flags |= indexUnique
 	}
-	dst = append(dst, flags)
-	dst, err = appendCount(dst, len(index.ColumnIDs))
-	if err != nil {
-		return nil, err
+	w.byte(flags)
+	if err := w.count(len(index.ColumnIDs)); err != nil {
+		return err
 	}
 	for _, id := range index.ColumnIDs {
-		dst = binary.BigEndian.AppendUint32(dst, uint32(id))
+		w.uint32(uint32(id))
 	}
-	return dst, nil
+	return nil
 }
 
 func decodeSchema[T any](data []byte, read func(*binaryReader) (T, error)) (T, error) {

@@ -14,8 +14,15 @@ import (
 
 // IndexTree 以固定根页保存变长索引键，页读写失败时调用方须回滚当前批次
 type IndexTree struct {
+	readIndexTree
 	pages PageArena
 	root  physical.Page
+}
+
+type readIndexTree struct {
+	reader   pageReader
+	rootPage readPage
+	rootNode indexNode
 }
 
 type indexBounds struct {
@@ -24,14 +31,14 @@ type indexBounds struct {
 	strictLower bool
 }
 
-type indexTreeStep struct {
-	page   physical.Page
+type indexTreeStep[P readPage] struct {
+	page   P
 	branch *indexInternalNode
 	child  int
 	bounds indexBounds
 }
 
-func (step indexTreeStep) childBounds(i int) indexBounds {
+func (step indexTreeStep[P]) childBounds(i int) indexBounds {
 	bounds := step.bounds
 	if i > 0 {
 		bounds.lower = step.branch.entries[i-1].key
@@ -52,38 +59,74 @@ func CreateIndexTree(pages PageArena) (*IndexTree, error) {
 	if err := writeIndexNode(root, &empty); err != nil {
 		return nil, err
 	}
-	return &IndexTree{
-		pages: pages,
-		root:  root,
-	}, nil
+	return newIndexTree(pages, root), nil
 }
 
 // OpenIndexTree 按持久化的根页号打开索引树
 func OpenIndexTree(pages PageArena, rootID physical.PageID) (*IndexTree, error) {
-	root, err := pages.Page(rootID)
+	t, err := openIndexTreeForEdit(pages, rootID)
 	if err != nil {
 		return nil, err
 	}
-	var bounds indexBounds
-	if _, err := readIndexNode(root, bounds); err != nil {
+	t.rootNode = nil
+	return t, nil
+}
+
+func openIndexTreeForEdit(pages PageArena, rootID physical.PageID) (*IndexTree, error) {
+	root, n, err := readIndexTreeNode(pages.Page, rootID, indexBounds{})
+	if err != nil {
 		return nil, err
 	}
+	t := newIndexTree(pages, root)
+	t.rootNode = n
+	return t, nil
+}
+
+func newIndexTree(pages PageArena, root physical.Page) *IndexTree {
 	return &IndexTree{
+		readIndexTree: readIndexTree{
+			reader: arenaPageReader{
+				pages: pages,
+			},
+			rootPage: root,
+		},
 		pages: pages,
 		root:  root,
+	}
+}
+
+func openReadIndexTree(pages pageReader, rootID physical.PageID) (*readIndexTree, error) {
+	var bounds indexBounds
+	root, n, err := readIndexTreeNode(pages.Page, rootID, bounds)
+	if err != nil {
+		return nil, err
+	}
+	return &readIndexTree{
+		reader:   pages,
+		rootPage: root,
+		rootNode: n,
 	}, nil
 }
 
 // RootPageID 返回索引固定根页的页号
-func (t *IndexTree) RootPageID() physical.PageID {
-	return t.root.ID()
+func (t *readIndexTree) RootPageID() physical.PageID {
+	return t.rootPage.ID()
 }
 
 func writeIndexNode(page physical.Page, n indexNode) error {
 	return page.Write(encodeIndexNode(n))
 }
 
-func readIndexNode(page physical.Page, bounds indexBounds) (indexNode, error) {
+func readIndexTreeNode[P readPage](getPage func(physical.PageID) (P, error), id physical.PageID, bounds indexBounds) (P, indexNode, error) {
+	page, err := getPage(id)
+	if err != nil {
+		return page, nil, err
+	}
+	n, err := readIndexNode(page, bounds)
+	return page, n, err
+}
+
+func readIndexNode(page readPage, bounds indexBounds) (indexNode, error) {
 	data, err := page.Read()
 	if err != nil {
 		return nil, err
@@ -115,47 +158,67 @@ func readIndexNode(page physical.Page, bounds indexBounds) (indexNode, error) {
 	return n, nil
 }
 
-func (t *IndexTree) locate(key []byte) ([]indexTreeStep, physical.Page, *indexLeafNode, error) {
-	var path []indexTreeStep
+func (t *readIndexTree) locate(key []byte) (*indexLeafNode, error) {
+	_, leaf, err := locateIndex(t.rootPage, t.rootNode, t.reader.Page, key, nil)
+	return leaf, err
+}
+
+func (t *IndexTree) locate(key []byte) ([]indexTreeStep[physical.Page], physical.Page, *indexLeafNode, error) {
+	var path []indexTreeStep[physical.Page]
+	rootNode := t.rootNode
+	t.rootNode = nil
+	page, leaf, err := locateIndex(t.root, rootNode, t.pages.Page, key, &path)
+	return path, page, leaf, err
+}
+
+func locateIndex[P readPage](page P, n indexNode, getPage func(physical.PageID) (P, error), key []byte, path *[]indexTreeStep[P]) (P, *indexLeafNode, error) {
 	var bounds indexBounds
-	page := t.root
-	for {
-		n, err := readIndexNode(page, bounds)
+	var err error
+	if n == nil {
+		n, err = readIndexNode(page, bounds)
 		if err != nil {
-			return nil, page, nil, err
+			return page, nil, err
 		}
+	}
+	for {
 		if leaf, ok := n.(*indexLeafNode); ok {
-			return path, page, leaf, nil
+			return page, leaf, nil
 		}
 		branch := n.(*indexInternalNode)
 		i := sort.Search(len(branch.entries), func(i int) bool {
 			return bytes.Compare(branch.entries[i].key, key) > 0
 		})
-		step := indexTreeStep{
+		step := indexTreeStep[P]{
 			page:   page,
 			branch: branch,
 			child:  i,
 			bounds: bounds,
 		}
-		path = append(path, step)
-		page, err = t.pages.Page(branch.childAt(i))
+		if path != nil {
+			*path = append(*path, step)
+		}
+		page, err = getPage(branch.childAt(i))
 		if err != nil {
-			return nil, page, nil, err
+			return page, nil, err
 		}
 		bounds = step.childBounds(i)
+		n, err = readIndexNode(page, bounds)
+		if err != nil {
+			return page, nil, err
+		}
 	}
 }
 
-func checkIndexKeySize(key []byte) error {
-	if len(key) == 0 || len(key) > maxIndexKeySize {
-		return fmt.Errorf("index key length %d outside [1, %d]: %w", len(key), maxIndexKeySize, os.ErrInvalid)
+func checkIndexKeyLength(size int) error {
+	if size == 0 || size > maxIndexKeySize {
+		return fmt.Errorf("index key length %d outside [1, %d]: %w", size, maxIndexKeySize, os.ErrInvalid)
 	}
 	return nil
 }
 
 // Add 插入一个完整索引键，重复键返回 ErrDuplicateKey
 func (t *IndexTree) Add(key []byte) error {
-	if err := checkIndexKeySize(key); err != nil {
+	if err := checkIndexKeyLength(len(key)); err != nil {
 		return err
 	}
 	return t.add(key)
@@ -194,7 +257,7 @@ func (t *IndexTree) Delete(key []byte) error {
 	return t.finishEdit(path, page, leaf, true)
 }
 
-func (t *IndexTree) finishEdit(path []indexTreeStep, page physical.Page, n indexNode, shrink bool) error {
+func (t *IndexTree) finishEdit(path []indexTreeStep[physical.Page], page physical.Page, n indexNode, shrink bool) error {
 	for {
 		size := n.state()
 		if len(path) == 0 {
@@ -237,7 +300,7 @@ func (t *IndexTree) splitRoot(page physical.Page, n indexNode) (*indexInternalNo
 	if indexNodeReferences(n, left.ID()) {
 		return nil, fmt.Errorf("unallocated page %d already referenced by index root", left.ID())
 	}
-	parent := indexTreeStep{
+	parent := indexTreeStep[physical.Page]{
 		page: page,
 		branch: &indexInternalNode{
 			firstChild: left.ID(),
@@ -262,8 +325,11 @@ func indexNodeReferences(n indexNode, id physical.PageID) bool {
 	}
 }
 
-func (t *IndexTree) splitPages(parent indexTreeStep, page physical.Page, n indexNode) error {
+func (t *IndexTree) splitPages(parent indexTreeStep[physical.Page], page physical.Page, n indexNode) error {
 	for {
+		if parent.child < 0 || parent.child > len(parent.branch.entries) {
+			panic("index split child out of range")
+		}
 		right, err := t.pages.Alloc()
 		if err != nil {
 			return err
@@ -304,7 +370,7 @@ func (t *IndexTree) collapseRoot(root physical.Page, childID physical.PageID) er
 	return child.Free()
 }
 
-func (t *IndexTree) repairChild(parent indexTreeStep, page physical.Page, n indexNode) error {
+func (t *IndexTree) repairChild(parent indexTreeStep[physical.Page], page physical.Page, n indexNode) error {
 	for _, i := range [...]int{parent.child - 1, parent.child + 1} {
 		if i < 0 || i > len(parent.branch.entries) {
 			continue
@@ -363,14 +429,24 @@ func checkIndexSiblings(left, right indexNode, rightID physical.PageID) error {
 }
 
 // Scan 按完整索引键升序遍历 [lower, upper)，nil 表示该端无界
-// 边界取调用时的值，迭代期间调用方须避免修改同一棵树
-func (t *IndexTree) Scan(lower, upper []byte) iter.Seq2[[]byte, error] {
-	start, end := bytes.Clone(lower), bytes.Clone(upper)
+// 边界取调用时的值，扫描期间应保持页视图有效，并避免修改扫描中的可写树
+func (t *readIndexTree) Scan(lower, upper []byte) iter.Seq2[[]byte, error] {
+	entries := t.scan(bytes.Clone(lower), bytes.Clone(upper))
+	return func(yield func([]byte, error) bool) {
+		for key, err := range entries {
+			if !yield(bytes.Clone(key), err) {
+				return
+			}
+		}
+	}
+}
+
+func (t *readIndexTree) scan(start, end []byte) iter.Seq2[[]byte, error] {
 	return func(yield func([]byte, error) bool) {
 		if end != nil && bytes.Compare(start, end) >= 0 {
 			return
 		}
-		_, _, leaf, err := t.locate(start)
+		leaf, err := t.locate(start)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -382,23 +458,18 @@ func (t *IndexTree) Scan(lower, upper []byte) iter.Seq2[[]byte, error] {
 				if end != nil && bytes.Compare(key, end) >= 0 {
 					return
 				}
-				if !yield(bytes.Clone(key), nil) {
+				if !yield(key, nil) {
 					return
 				}
 			}
 			if !leaf.hasNextLeaf {
 				return
 			}
-			page, err := t.pages.Page(leaf.nextLeaf)
-			if err != nil {
-				yield(nil, err)
-				return
-			}
 			bounds := indexBounds{
 				lower:       leaf.keys[len(leaf.keys)-1],
 				strictLower: true,
 			}
-			next, err := readIndexNode(page, bounds)
+			page, next, err := readIndexTreeNode(t.reader.Page, leaf.nextLeaf, bounds)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -415,17 +486,21 @@ func (t *IndexTree) Scan(lower, upper []byte) iter.Seq2[[]byte, error] {
 
 // Drop 后序释放索引树全部页，中途失败时调用方须回滚当前批次
 func (t *IndexTree) Drop() error {
-	var bounds indexBounds
-	return t.dropSubtree(t.root, bounds)
+	rootNode := t.rootNode
+	t.rootNode = nil
+	return t.dropSubtree(t.root, indexBounds{}, rootNode)
 }
 
-func (t *IndexTree) dropSubtree(page physical.Page, bounds indexBounds) error {
-	n, err := readIndexNode(page, bounds)
-	if err != nil {
-		return err
+func (t *IndexTree) dropSubtree(page physical.Page, bounds indexBounds, n indexNode) error {
+	if n == nil {
+		var err error
+		n, err = readIndexNode(page, bounds)
+		if err != nil {
+			return err
+		}
 	}
 	if branch, ok := n.(*indexInternalNode); ok {
-		step := indexTreeStep{
+		step := indexTreeStep[physical.Page]{
 			branch: branch,
 			bounds: bounds,
 		}
@@ -434,7 +509,7 @@ func (t *IndexTree) dropSubtree(page physical.Page, bounds indexBounds) error {
 			if err != nil {
 				return err
 			}
-			if err := t.dropSubtree(child, step.childBounds(i)); err != nil {
+			if err := t.dropSubtree(child, step.childBounds(i), nil); err != nil {
 				return err
 			}
 		}

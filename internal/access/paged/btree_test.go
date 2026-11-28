@@ -71,7 +71,7 @@ func TestBTreeUpdate(t *testing.T) {
 	}
 	assertTreeRow(t, tree, 1, original, true)
 	assertTreeRow(t, tree, 2, nil, true)
-	n, err := readPageNode(tree.root)
+	n, err := readPageNode(tree.root, keyBounds{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,7 +610,7 @@ func TestBTreeDropRollsBackAfterMissingChild(t *testing.T) {
 	if err := arena.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	root, err := readPageNode(tree.root)
+	root, err := readPageNode(tree.root, keyBounds{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,4 +630,210 @@ func TestBTreeDropRollsBackAfterMissingChild(t *testing.T) {
 	for i := range 2 {
 		assertTreeRow(t, tree, i, row, true)
 	}
+}
+
+func TestBTreeRejectsLeafWithWrongRootRole(t *testing.T) {
+	_, arena, tree := newTestBTree(t)
+	child, err := arena.Alloc()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := arena.Alloc()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootLeaf := &leafNode{
+		entries: []Entry{
+			{
+				Key: treeKey(1),
+			},
+		},
+		nextLeaf:    peer.ID(),
+		hasNextLeaf: true,
+	}
+	if err := writeNode(tree.root, rootLeaf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenBTree(arena, tree.RootPageID()); err == nil {
+		t.Fatal("opened root leaf with a successor")
+	}
+	if _, _, err := tree.Find(treeKey(1)); err == nil {
+		t.Fatal("read root leaf with a successor")
+	}
+	branch := &internalNode{
+		firstChild: child.ID(),
+		entries: []branchEntry{
+			{
+				key:   treeKey(10),
+				child: peer.ID(),
+			},
+		},
+	}
+	if err := writeNode(tree.root, branch); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNode(child, &leafNode{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tree.Find(treeKey(3)); err == nil {
+		t.Fatal("empty child leaf returned a normal lookup result")
+	}
+	if err := tree.Add(treeKey(3), nil); err == nil {
+		t.Fatal("inserted into an empty non-root leaf")
+	}
+	for _, err := range tree.Scan(nil, nil) {
+		if err != nil {
+			return
+		}
+		t.Fatal("scan yielded an entry from the corrupt tree")
+	}
+	t.Fatal("scan omitted corruption")
+}
+
+func TestBTreeSplitRejectsDanglingLeafSuccessor(t *testing.T) {
+	_, arena, tree := newTestBTree(t)
+	left, err := arena.Alloc()
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := arena.Alloc()
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := right.ID() + 1
+	parent := encodeNode(&internalNode{
+		firstChild: left.ID(),
+		entries: []branchEntry{
+			{
+				key:   treeKey(10),
+				child: right.ID(),
+			},
+		},
+	})
+	leaf := encodeNode(&leafNode{
+		entries: []Entry{
+			{
+				Key: treeKey(1),
+				Row: make([]byte, leafCapacity-leafEntryOverhead),
+			},
+		},
+		nextLeaf:    missing,
+		hasNextLeaf: true,
+	})
+	if err := tree.root.Write(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := left.Write(leaf); err != nil {
+		t.Fatal(err)
+	}
+	if err := arena.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Add(treeKey(2), nil); err == nil {
+		t.Fatal("split allocated a right leaf pointing at itself")
+	}
+	for page, want := range map[physical.Page][]byte{
+		tree.root: parent,
+		left:      leaf,
+	} {
+		got, err := page.Read()
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("rejected split changed page %d, read error %v", page.ID(), err)
+		}
+	}
+	if err := arena.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arena.Page(missing); !errors.Is(err, dberr.ErrInvalidPage) {
+		t.Fatalf("new page remained after rollback: %v", err)
+	}
+}
+
+func TestReadBTreeSharedRootReturnsIndependentRows(t *testing.T) {
+	_, arena, tree := newTestBTree(t)
+	key := treeKey(1)
+	if err := tree.Add(key, []byte("row")); err != nil {
+		t.Fatal(err)
+	}
+	if err := arena.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := arena.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	reader := snapshotPageReader{
+		snapshot: snapshot,
+	}
+	view, err := openReadBTree(reader, tree.RootPageID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for entry, err := range view.Scan(nil, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry.Row[0]++
+	}
+	row, found, err := view.Find(key)
+	if err != nil || !found || string(row) != "row" {
+		t.Fatalf("scan modified cached root: %q, %v, %v", row, found, err)
+	}
+	row[0]++
+	row, found, err = view.find(key)
+	if err != nil || !found || string(row) != "row" {
+		t.Fatalf("Find modified cached root: %q, %v, %v", row, found, err)
+	}
+}
+
+func TestBTreeRootSplitRejectsDanglingChild(t *testing.T) {
+	_, arena, tree := newTestBTree(t)
+	leaf, err := arena.Alloc()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNode(leaf, &leafNode{
+		entries: []Entry{
+			{
+				Key: treeKey(1),
+				Row: make([]byte, leafCapacity-leafEntryOverhead),
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root := &internalNode{
+		firstChild: leaf.ID(),
+		entries:    make([]branchEntry, maxChildren-1),
+	}
+	for i := range root.entries {
+		root.entries[i] = branchEntry{
+			key:   treeKey(10 + i),
+			child: leaf.ID() + 2 + physical.PageID(i),
+		}
+	}
+	data := encodeNode(root)
+	if err := tree.root.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := arena.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Add(treeKey(2), nil); err == nil {
+		t.Fatal("root split reused a referenced child page")
+	}
+	got, err := tree.root.Read()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("root changed after rejected split: %v", err)
+	}
+	if err := arena.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []physical.PageID{leaf.ID() + 1, leaf.ID() + 2} {
+		if _, err := arena.Page(id); !errors.Is(err, dberr.ErrInvalidPage) {
+			t.Fatalf("page %d visible after rollback: %v", id, err)
+		}
+	}
+	assertTreeRow(t, tree, 2, nil, false)
 }

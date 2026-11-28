@@ -236,3 +236,205 @@ func checkStoreTestIndex(t *testing.T, store *Store, txn access.Txn, table acces
 		t.Fatal(err)
 	}
 }
+
+func TestStoreTableCacheSchemaOwnership(t *testing.T) {
+	f := seedStoreSnapshot(t, 1, 0)
+	s := f.store
+	txn := beginStoreTest(t, s)
+	if _, err := s.AlterTable(txn, f.table.ID, &access.AddColumnAction{
+		Column: access.ColumnSchema{
+			Name:    "visible",
+			Type:    datum.TypeBool,
+			Default: new(datum.BoolValue(true)),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Commit(txn); err != nil {
+		t.Fatal(err)
+	}
+
+	txn = beginStoreTest(t, s)
+	for range 2 {
+		schema, err := s.GetTableByID(txn, f.table.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		schema.Columns[0].Name = "changed by caller"
+		*schema.Columns[2].Default = datum.BoolValue(false)
+		schema.Indexes[0].ColumnIDs[0] = 0
+		again, err := s.GetTableByID(txn, f.table.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again.Columns[0].Name != "id" || !again.Columns[2].Default.Bool || again.Indexes[0].ColumnIDs[0] != again.Columns[0].ID {
+			t.Fatalf("caller changed the cached schema: %+v", again)
+		}
+		if err := s.Update(txn, f.table.ID, f.keys[0], append(slices.Clone(f.rows[0]), datum.BoolValue(false))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Rollback(txn); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreWriterCursorValidatesDroppedRoots(t *testing.T) {
+	f := seedStoreSnapshot(t, 1, 0)
+	s := f.store
+	txn := beginStoreTest(t, s)
+	if err := s.Update(txn, f.table.ID, f.keys[0], f.rows[0]); err != nil {
+		t.Fatal(err)
+	}
+	records, err := s.Scan(txn, f.table.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := s.IndexScan(txn, f.table.ID, f.index.ID, access.UnboundedRange())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropTable(txn, f.table.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := records.Next(); ok || !errors.Is(err, dberr.ErrInvalidPage) {
+		t.Fatalf("record cursor retained freed root: %v, %v", ok, err)
+	}
+	if _, ok, err := index.Next(); ok || !errors.Is(err, dberr.ErrInvalidPage) {
+		t.Fatalf("index cursor retained freed root: %v, %v", ok, err)
+	}
+	if err := s.Rollback(txn); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreLowerBoundSkipsNullsInCompositeIndex(t *testing.T) {
+	f := seedStoreSnapshot(t, 0, 0)
+	s := f.store
+	txn := beginStoreTest(t, s)
+	table, err := s.CreateTable(txn, &access.TableSchema{
+		Name: "pairs",
+		Columns: []access.ColumnSchema{
+			{
+				Name: "a",
+				Type: datum.TypeInt,
+			},
+			{
+				Name: "b",
+				Type: datum.TypeInt,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := s.CreateIndex(txn, &access.IndexSchema{
+		Name:      "ab",
+		TableID:   table.ID,
+		ColumnIDs: []access.ColumnID{table.Columns[0].ID, table.Columns[1].ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, two, null := datum.IntValue(1), datum.IntValue(2), datum.NullValue()
+	var keys []access.RowKey
+	for _, row := range []datum.Row{{one, one}, {one, null}, {two, one}, {null, one}} {
+		key, err := s.Insert(txn, table.ID, row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, key)
+	}
+	checkStoreTestIndex(t, s, txn, table.ID, idx.ID, access.KeyRange{
+		Start: access.InclusiveBound(one),
+	}, keys[0], keys[2])
+	checkStoreTestIndex(t, s, txn, table.ID, idx.ID, access.UnboundedRange(), keys...)
+	if err := s.Commit(txn); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreUnindexedFloatConstraint(t *testing.T) {
+	f := seedStoreSnapshot(t, 0, 0)
+	s := f.store
+	txn := beginStoreTest(t, s)
+	table, err := s.CreateTable(txn, &access.TableSchema{
+		Name: "scores",
+		Columns: []access.ColumnSchema{
+			{
+				Name:   "value",
+				Type:   datum.TypeFloat,
+				Unique: true,
+			},
+			{
+				Name: "number",
+				Type: datum.TypeInt,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropIndex(txn, table.ID, table.Indexes[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	nan := datum.FloatValue(math.NaN())
+	otherNaN := datum.FloatValue(math.Float64frombits(0xfff8000000000001))
+	zero := datum.FloatValue(0)
+	negativeZero := datum.FloatValue(math.Copysign(0, -1))
+	key, err := s.Insert(txn, table.ID, datum.Row{nan, datum.IntValue(0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Insert(txn, table.ID, datum.Row{zero, datum.IntValue(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(txn, table.ID, key, datum.Row{otherNaN, datum.IntValue(2)}); err != nil {
+		t.Fatalf("unchanged logical NaN: %v", err)
+	}
+	if err := s.Update(txn, table.ID, key, datum.Row{negativeZero, datum.IntValue(3)}); !errors.Is(err, dberr.ErrDuplicateKey) {
+		t.Fatalf("changed key conflicts with +0: %v", err)
+	}
+	if _, err := s.Insert(txn, table.ID, datum.Row{otherNaN, datum.IntValue(4)}); !errors.Is(err, dberr.ErrDuplicateKey) {
+		t.Fatalf("noncanonical NaN duplicates existing logical key: %v", err)
+	}
+	if err := s.Rollback(txn); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreMaxExclusiveBoundValidatesIndexRoot(t *testing.T) {
+	f := seedStoreSnapshot(t, 1, 0)
+	s := f.store
+	m, err := s.db.table(f.table.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := m.indexes[0]
+	page, err := s.db.arena.Page(idx.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := page.Write(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	txn := beginStoreTest(t, s)
+	start := access.ExclusiveBound(datum.IntValue(math.MaxInt64))
+	checkStoreTestIndex(t, s, txn, f.table.ID, idx.schema.ID, access.KeyRange{
+		Start: start,
+		End:   access.InclusiveBound(datum.IntValue(0)),
+	})
+	it, err := s.IndexScan(txn, f.table.ID, idx.schema.ID, access.KeyRange{
+		Start: start,
+	})
+	if err == nil {
+		it.Close()
+		t.Fatal("IndexScan accepted damaged root for exclusive maximum with unbounded end")
+	}
+	if err := s.Commit(txn); err != nil {
+		t.Fatal(err)
+	}
+}

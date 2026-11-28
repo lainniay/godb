@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync"
+	"sync/atomic"
 
 	"github.com/lainniay/godb/internal/access"
 	"github.com/lainniay/godb/internal/dberr"
@@ -61,6 +63,14 @@ func metaRoots(data []byte) (physical.PageID, physical.PageID, error) {
 	return dir, schemas, nil
 }
 
+func readMetaRoots(meta readPage) (physical.PageID, physical.PageID, error) {
+	data, err := meta.Read()
+	if err != nil {
+		return 0, 0, err
+	}
+	return metaRoots(data)
+}
+
 func (db *Database) allocateTableID() (access.TableID, error) {
 	id, _, err := db.reserveCatalogIDs(true, 0)
 	return id, err
@@ -106,10 +116,31 @@ func (db *Database) reserveCatalogIDs(table bool, indexes int) (access.TableID, 
 
 // Database 将表目录、系统 Schema 树和数据树的修改纳入同一 Arena 批次
 type Database struct {
-	arena     *physical.Arena
-	meta      physical.Page
-	directory tableDirectory
-	schemas   *BTree
+	readDatabase
+	arena       *physical.Arena
+	meta        physical.Page
+	directory   tableDirectory
+	schemas     *BTree
+	snapshotMu  sync.Mutex
+	latestRoots atomic.Pointer[snapshotRoots]
+}
+
+type snapshotRoots struct {
+	lsn        uint64
+	directory  physical.PageID
+	schemas    physical.PageID
+	schemaNode node
+}
+
+type readDatabase struct {
+	pages     pageReader
+	directory *readTableDirectory
+	schemas   *readBTree
+}
+
+type dbSnapshot struct {
+	readDatabase
+	snap *physical.Snapshot
 }
 
 // Create 以 4096 字节页新建数据库，返回时空目录和系统 Schema 树已提交
@@ -178,11 +209,7 @@ func openDatabase(arena *physical.Arena) (*Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := meta.Read()
-	if err != nil {
-		return nil, err
-	}
-	dirID, schemaID, err := metaRoots(data)
+	dirID, schemaID, err := readMetaRoots(meta)
 	if err != nil {
 		return nil, err
 	}
@@ -202,16 +229,108 @@ func openDatabase(arena *physical.Arena) (*Database, error) {
 }
 
 func newDatabase(arena *physical.Arena, meta, dir physical.Page, schemas *BTree) *Database {
-	return &Database{
-		arena: arena,
-		meta:  meta,
-		directory: tableDirectory{
-			pages:      arena,
-			root:       dir,
-			schemaRoot: schemas.RootPageID(),
-		},
-		schemas: schemas,
+	db := &Database{
+		arena:     arena,
+		meta:      meta,
+		directory: newTableDirectory(arena, dir, schemas.RootPageID()),
+		schemas:   schemas,
 	}
+	db.readDatabase = readDatabase{
+		pages:     db.directory.reader,
+		directory: &db.directory.readTableDirectory,
+		schemas:   &schemas.readBTree,
+	}
+	return db
+}
+
+func (db *Database) snapshot() (*dbSnapshot, error) {
+	snapshot, err := db.arena.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	reader, err := db.snapshotReader(snapshot)
+	if err != nil {
+		return nil, errors.Join(err, snapshot.Close())
+	}
+	return &dbSnapshot{
+		readDatabase: reader,
+		snap:         snapshot,
+	}, nil
+}
+
+func (db *Database) snapshotReader(snapshot *physical.Snapshot) (readDatabase, error) {
+	var empty readDatabase
+	pages := snapshotPageReader{
+		snapshot: snapshot,
+	}
+	lsn := snapshot.LSN()
+	roots := db.latestRoots.Load()
+	if roots == nil || roots.lsn != lsn {
+		db.snapshotMu.Lock()
+		defer db.snapshotMu.Unlock()
+		roots = db.latestRoots.Load()
+	}
+	if roots == nil || roots.lsn != lsn {
+		meta, err := pages.Page(0)
+		if err != nil {
+			return empty, err
+		}
+		dirID, schemaID, err := readMetaRoots(meta)
+		if err != nil {
+			return empty, err
+		}
+		roots = &snapshotRoots{
+			lsn:       lsn,
+			directory: dirID,
+			schemas:   schemaID,
+		}
+	}
+	dir, err := pages.Page(roots.directory)
+	if err != nil {
+		return empty, err
+	}
+	root, err := pages.Page(roots.schemas)
+	if err != nil {
+		return empty, err
+	}
+	if roots.schemaNode == nil {
+		roots.schemaNode, err = readPageNode(root, keyBounds{})
+		if err != nil {
+			return empty, err
+		}
+		if latest := db.latestRoots.Load(); latest == nil || latest.lsn < lsn {
+			db.latestRoots.Store(roots)
+		}
+	}
+	return readDatabase{
+		pages: pages,
+		directory: &readTableDirectory{
+			reader:     pages,
+			rootPage:   dir,
+			schemaRoot: roots.schemas,
+		},
+		schemas: &readBTree{
+			reader:   pages,
+			rootPage: root,
+			rootNode: roots.schemaNode,
+		},
+	}, nil
+}
+
+func (db *Database) stagedLSN() uint64 {
+	return db.arena.StagedLSN()
+}
+
+func (db *Database) commitAsync() (<-chan error, error) {
+	return db.arena.CommitAsync()
+}
+
+func (s *dbSnapshot) lsn() uint64 {
+	return s.snap.LSN()
+}
+
+func (s *dbSnapshot) close() error {
+	return s.snap.Close()
 }
 
 // Commit 原子提交当前批次，结果未知时返回 ErrCommitUncertain
@@ -230,15 +349,35 @@ func (db *Database) Close() error {
 }
 
 type tableDirectory struct {
-	pages      PageArena
-	root       physical.Page
+	readTableDirectory
+	pages PageArena
+	root  physical.Page
+}
+
+type readTableDirectory struct {
+	reader     pageReader
+	rootPage   readPage
 	schemaRoot physical.PageID
 }
 
-type directoryPath struct {
+func newTableDirectory(arena PageArena, root physical.Page, schemaRoot physical.PageID) tableDirectory {
+	return tableDirectory{
+		readTableDirectory: readTableDirectory{
+			reader: arenaPageReader{
+				pages: arena,
+			},
+			rootPage:   root,
+			schemaRoot: schemaRoot,
+		},
+		pages: arena,
+		root:  root,
+	}
+}
+
+type directoryPath[P readPage] struct {
 	level1     []byte
 	level2     []byte
-	level2Page physical.Page
+	level2Page P
 	tableRoot  physical.PageID
 }
 
@@ -272,11 +411,11 @@ func directorySlot(page []byte, index access.TableID) []byte {
 	return page[offset : offset+catalogSlotSize]
 }
 
-func (d tableDirectory) validTarget(id, owner physical.PageID) bool {
-	return id != 0 && id != d.root.ID() && id != d.schemaRoot && id != owner
+func (d readTableDirectory) validTarget(id, owner physical.PageID) bool {
+	return id != 0 && id != d.rootPage.ID() && id != d.schemaRoot && id != owner
 }
 
-func (d tableDirectory) readSlot(slot []byte, owner physical.PageID) (physical.PageID, error) {
+func (d readTableDirectory) readSlot(slot []byte, owner physical.PageID) (physical.PageID, error) {
 	entry := dirEntry(binary.BigEndian.Uint64(slot))
 	if entry.isEmpty() {
 		return 0, nil
@@ -288,46 +427,54 @@ func (d tableDirectory) readSlot(slot []byte, owner physical.PageID) (physical.P
 	return id, nil
 }
 
-func (d tableDirectory) validateRoot() error {
-	data, err := d.root.Read()
+func (d readTableDirectory) validateRoot() error {
+	data, err := d.rootPage.Read()
 	if err != nil {
 		return err
 	}
-	seen := make(map[physical.PageID]bool)
+	seen := make(map[physical.PageID]struct{})
 	for i := range catalogSlotsPerPage {
-		id, err := d.readSlot(directorySlot(data, access.TableID(i)), d.root.ID())
+		id, err := d.readSlot(directorySlot(data, access.TableID(i)), d.rootPage.ID())
 		if err != nil {
 			return err
 		}
 		if id == 0 {
 			continue
 		}
-		if seen[id] {
+		if _, duplicate := seen[id]; duplicate {
 			return fmt.Errorf("duplicate directory page %d: %w", id, dberr.ErrInvalidPage)
 		}
-		if _, err := d.pages.Page(id); err != nil {
+		if _, err := d.reader.Page(id); err != nil {
 			return err
 		}
-		seen[id] = true
+		seen[id] = struct{}{}
 	}
 	return nil
 }
 
-func (d tableDirectory) path(id access.TableID) (directoryPath, error) {
-	var path directoryPath
+func (d readTableDirectory) path(id access.TableID) (directoryPath[readPage], error) {
+	return readDirectoryPath(d, d.rootPage, d.reader.Page, id)
+}
+
+func (d tableDirectory) path(id access.TableID) (directoryPath[physical.Page], error) {
+	return readDirectoryPath(d.readTableDirectory, d.root, d.pages.Page, id)
+}
+
+func readDirectoryPath[P readPage](d readTableDirectory, root P, getPage func(physical.PageID) (P, error), id access.TableID) (directoryPath[P], error) {
+	var path directoryPath[P]
 	if id == 0 || id > maxTableID {
 		return path, fmt.Errorf("table ID %d outside directory range: %w", id, dberr.ErrTableNotFound)
 	}
 	var err error
-	path.level1, err = d.root.Read()
+	path.level1, err = root.Read()
 	if err != nil {
 		return path, err
 	}
-	pageID, err := d.readSlot(directorySlot(path.level1, id>>catalogBitsPerLevel), d.root.ID())
+	pageID, err := d.readSlot(directorySlot(path.level1, id>>catalogBitsPerLevel), root.ID())
 	if err != nil || pageID == 0 {
 		return path, err
 	}
-	path.level2Page, err = d.pages.Page(pageID)
+	path.level2Page, err = getPage(pageID)
 	if err != nil {
 		return path, err
 	}
@@ -339,7 +486,7 @@ func (d tableDirectory) path(id access.TableID) (directoryPath, error) {
 	return path, err
 }
 
-func (d tableDirectory) lookup(id access.TableID) (physical.PageID, bool, error) {
+func (d readTableDirectory) lookup(id access.TableID) (physical.PageID, bool, error) {
 	path, err := d.path(id)
 	return path.tableRoot, path.tableRoot != 0, err
 }

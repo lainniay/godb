@@ -181,6 +181,28 @@ func TestOpenDatabaseRejectsDamagedMeta(t *testing.T) {
 	}
 }
 
+func TestDatabaseSnapshotRejectsDamagedMeta(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "corrupt.db")
+	db, err := Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.meta.Write(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := db.snapshot(); err == nil {
+		snap.close()
+		t.Fatal("opened a snapshot with invalid meta")
+	}
+	if readers := db.arena.Stats().ActiveReaders; readers != 0 {
+		t.Fatalf("failed snapshot left %d active readers", readers)
+	}
+}
+
 func newTestDirectory(t *testing.T) (*physical.Arena, tableDirectory) {
 	t.Helper()
 	a, err := physical.Create(filepath.Join(t.TempDir(), "directory.db"), pageSize)
@@ -193,11 +215,7 @@ func newTestDirectory(t *testing.T) (*physical.Arena, tableDirectory) {
 	allocDirectoryTestPage(t, a)
 	root := allocDirectoryTestPage(t, a)
 	schema := allocDirectoryTestPage(t, a)
-	return a, tableDirectory{
-		pages:      a,
-		root:       root,
-		schemaRoot: schema.ID(),
-	}
+	return a, newTableDirectory(a, root, schema.ID())
 }
 
 func allocDirectoryTestPage(t *testing.T, a *physical.Arena) physical.Page {
@@ -337,5 +355,53 @@ func TestTableDirectoryRejectsCorruptReferences(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestSnapshotBindsCachedRootsToEachReader(t *testing.T) {
+	db, _ := createCatalogTestDB(t)
+	table := createCatalogTestTable(t, db, "items")
+	if err := db.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	first, err := db.snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.close()
+	before := db.arena.Stats()
+	second, err := db.snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.close()
+	after := db.arena.Stats()
+	if after.Hits+after.Misses != before.Hits+before.Misses {
+		t.Fatal("second reader re-read a validated page at the same LSN")
+	}
+	if err := first.close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.schemas.rootPage.Read(); err != nil {
+		t.Fatalf("second reader lost its schema root: %v", err)
+	}
+	if _, err := second.tableRoot(table.ID); err != nil {
+		t.Fatalf("second reader lost its table directory: %v", err)
+	}
+	if err := db.schemas.root.Write(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := db.snapshot(); err == nil {
+		snap.close()
+		t.Fatal("reused a schema root from an older LSN")
+	}
+	if db.arena.Stats().ActiveReaders != 1 {
+		t.Fatal("failed snapshot leaked a reader")
+	}
+	if _, err := second.GetTableByID(table.ID); err != nil {
+		t.Fatalf("new commit changed the old reader: %v", err)
 	}
 }
