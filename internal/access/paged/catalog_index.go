@@ -56,7 +56,7 @@ func prepareCatalogIndex(m *tableMeta, idx access.IndexSchema) ([]int, error) {
 }
 
 type indexBackfill struct {
-	keys [][]byte
+	keys []encodedIndexKey
 	seen map[string]struct{}
 }
 
@@ -74,7 +74,7 @@ func (b *indexBackfill) add(values []datum.Value, rowKey TreeKey) error {
 		return err
 	}
 	if b.seen != nil && !hasNullIndexValue(values) {
-		prefix := string(key[:len(key)-rowKeySize])
+		prefix := string(key.prefix())
 		if _, found := b.seen[prefix]; found {
 			return dberr.ErrDuplicateKey
 		}
@@ -84,7 +84,7 @@ func (b *indexBackfill) add(values []datum.Value, rowKey TreeKey) error {
 	return nil
 }
 
-func (db *Database) buildIndex(tableID access.TableID, id access.IndexID, idx *tableIndex, keys [][]byte) error {
+func (db *Database) buildIndex(tableID access.TableID, id access.IndexID, idx *tableIndex, keys []encodedIndexKey) error {
 	tree, err := CreateIndexTree(db.arena)
 	if err != nil {
 		return err

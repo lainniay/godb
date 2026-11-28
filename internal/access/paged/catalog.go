@@ -224,18 +224,6 @@ func (db *Database) TableTree(id access.TableID) (*BTree, error) {
 	return OpenBTree(db.arena, root)
 }
 
-func (db *readDatabase) readTableTree(id access.TableID) (*readBTree, error) {
-	root, err := db.tableRoot(id)
-	if err != nil {
-		return nil, err
-	}
-	return openReadBTree(db.pages, root)
-}
-
-func (db *readDatabase) readIndexTree(root physical.PageID) (*readIndexTree, error) {
-	return openReadIndexTree(db.pages, root)
-}
-
 func (db *readDatabase) tableRoot(id access.TableID) (physical.PageID, error) {
 	root, found, err := db.directory.lookup(id)
 	if err != nil {
@@ -266,18 +254,20 @@ func (db *Database) AllocateRowKey(id access.TableID) (TreeKey, error) {
 	if err != nil {
 		return key, err
 	}
-	return db.allocateRowKey(m)
+	return db.allocateRowKey(&m)
 }
 
-func (db *Database) allocateRowKey(m tableMeta) (TreeKey, error) {
+func (db *Database) allocateRowKey(m *tableMeta) (TreeKey, error) {
 	var key TreeKey
 	if m.nextRowID == math.MaxUint64 {
 		return key, errors.New("row ID space exhausted")
 	}
-	m.nextRowID++
-	if err := db.saveTable(m); err != nil {
+	updated := *m
+	updated.nextRowID++
+	if err := db.saveTable(updated); err != nil {
 		return key, err
 	}
+	m.nextRowID = updated.nextRowID
 	binary.BigEndian.PutUint64(key[:], m.nextRowID)
 	return key, nil
 }

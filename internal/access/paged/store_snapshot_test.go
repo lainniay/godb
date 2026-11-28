@@ -314,6 +314,9 @@ func TestStoreSnapshotCursorSurvivesWriteUpgrade(t *testing.T) {
 				t.Fatalf("upgraded writer retained %d snapshots, want 1 for its old cursors", got)
 			}
 			checkSnapshotCursors(t, f, records, index)
+			if got := s.db.arena.Stats().ActiveReaders; got != 0 {
+				t.Fatalf("exhausted cursors retained %d snapshots", got)
+			}
 			if finish == "commit" {
 				err = s.Commit(txn)
 			} else {

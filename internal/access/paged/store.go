@@ -25,13 +25,16 @@ type Store struct {
 }
 
 type pagedTxn struct {
-	id      access.TxnID
-	store   *Store
-	mu      sync.Mutex
-	snap    *dbSnapshot
-	writer  bool
-	state   txnState
-	cursors map[*cursorState]struct{}
+	id              access.TxnID
+	store           *Store
+	mu              sync.Mutex
+	snap            *dbSnapshot
+	writer          bool
+	state           txnState
+	cursors         map[*cursorState]struct{}
+	tables          map[access.TableID]*txnTable
+	writeEpoch      uint64
+	snapshotCursors int
 }
 
 type txnState uint8
@@ -138,10 +141,9 @@ func (s *Store) Begin() (access.Txn, error) {
 func (s *Store) registerTxnLocked(snap *dbSnapshot) *pagedTxn {
 	s.nextTxnID++
 	t := &pagedTxn{
-		id:      s.nextTxnID,
-		store:   s,
-		snap:    snap,
-		cursors: make(map[*cursorState]struct{}),
+		id:    s.nextTxnID,
+		store: s,
+		snap:  snap,
 	}
 	s.txns[t] = struct{}{}
 	return t
@@ -189,6 +191,7 @@ func (s *Store) lockWrite(txn access.Txn) (*pagedTxn, error) {
 		t.unlockWrite()
 		return nil, err
 	}
+	t.writeEpoch++
 	return t, nil
 }
 
@@ -215,9 +218,10 @@ func (s *Store) upgradeToWriter(t *pagedTxn) error {
 	}
 	s.writeTxn = t
 	t.writer = true
+	t.tables = nil
 	s.mu.Unlock()
 
-	if len(t.cursors) == 0 {
+	if t.snapshotCursors == 0 {
 		return t.closeSnapshot()
 	}
 	return nil
@@ -240,7 +244,9 @@ func (t *pagedTxn) closeLocked(state txnState) error {
 	for c := range t.cursors {
 		c.release()
 	}
-	clear(t.cursors)
+	t.cursors = nil
+	t.tables = nil
+	t.snapshotCursors = 0
 	return t.closeSnapshot()
 }
 
@@ -315,8 +321,13 @@ func (s *Store) stageBatch(fn func(access.Txn) error) (done <-chan error, err er
 		return nil, err, false
 	}
 	defer func() {
-		if done == nil && !uncertain {
-			if rollbackErr := s.Rollback(t); rollbackErr != nil && !errors.Is(rollbackErr, dberr.ErrTxnClosed) {
+		if done != nil || uncertain {
+			return
+		}
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.state == txnActive {
+			if rollbackErr := s.rollbackLocked(t); rollbackErr != nil && !errors.Is(rollbackErr, dberr.ErrTxnClosed) {
 				err = errors.Join(err, rollbackErr)
 			}
 		}
@@ -327,13 +338,16 @@ func (s *Store) stageBatch(fn func(access.Txn) error) (done <-chan error, err er
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	switch t.state {
+	case txnActive:
+		done, err = s.stageWriter(t)
+		return done, err, errors.Is(err, dberr.ErrCommitUncertain)
 	case txnEnded:
 		return nil, nil, false
 	case txnStoreClosed:
 		return nil, dberr.ErrTxnClosed, false
+	default:
+		panic("invalid transaction state")
 	}
-	done, err = s.stageWriter(t)
-	return done, err, errors.Is(err, dberr.ErrCommitUncertain)
 }
 
 func (s *Store) beginBatch() (*pagedTxn, error) {
@@ -356,12 +370,16 @@ func (s *Store) Rollback(txn access.Txn) error {
 	if err != nil {
 		return err
 	}
+	defer t.mu.Unlock()
+	return s.rollbackLocked(t)
+}
+
+func (s *Store) rollbackLocked(t *pagedTxn) error {
 	if !t.writer {
-		defer t.mu.Unlock()
 		return s.endTxn(t)
 	}
 	s.writeMu.Lock()
-	defer t.unlockWrite()
+	defer s.writeMu.Unlock()
 	if s.isClosed() {
 		return dberr.ErrTxnClosed
 	}
@@ -399,6 +417,12 @@ func newStoreCursor[T any](t *pagedTxn, seq iter.Seq2[T, error]) *storeCursor[T]
 			stop()
 			c.next = nil
 		}
+		if t.cursors == nil {
+			t.cursors = make(map[*cursorState]struct{})
+		}
+		if !c.writer {
+			t.snapshotCursors++
+		}
 		t.cursors[&c.state] = struct{}{}
 	}
 	return c
@@ -424,15 +448,28 @@ func (c *storeCursor[T]) Next() (T, bool, error) {
 	}
 	entry, err, ok := c.next()
 	if err != nil || !ok {
-		c.release()
+		if closeErr := c.release(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
 		return zero, false, err
 	}
 	return entry, true, nil
 }
 
-func (c *storeCursor[T]) release() {
+func (c *storeCursor[T]) release() error {
+	if c.state.stop == nil {
+		return nil
+	}
 	c.state.release()
-	delete(c.txn.cursors, &c.state)
+	t := c.txn
+	delete(t.cursors, &c.state)
+	if !c.writer {
+		t.snapshotCursors--
+		if t.writer && t.snapshotCursors == 0 {
+			return t.closeSnapshot()
+		}
+	}
+	return nil
 }
 
 func (c *storeCursor[T]) Close() error {
@@ -443,9 +480,8 @@ func (c *storeCursor[T]) Close() error {
 		t.store.writeMu.Lock()
 		defer t.store.writeMu.Unlock()
 	}
-	c.release()
 	c.closed = true
-	return nil
+	return c.release()
 }
 
 func (s *Store) GetTableByID(txn access.Txn, id access.TableID) (*access.TableSchema, error) {
@@ -454,7 +490,11 @@ func (s *Store) GetTableByID(txn access.Txn, id access.TableID) (*access.TableSc
 		return nil, err
 	}
 	defer t.unlockRead()
-	return db.GetTableByID(id)
+	table, err := t.table(db, id)
+	if err != nil {
+		return nil, err
+	}
+	return table.schemaCopy(), nil
 }
 
 func (s *Store) GetTableByName(txn access.Txn, name string) (*access.TableSchema, error) {
@@ -490,6 +530,7 @@ func (s *Store) DropTable(txn access.Txn, id access.TableID) error {
 		return err
 	}
 	defer t.unlockWrite()
+	delete(t.tables, id)
 	return s.db.DropTable(id)
 }
 
@@ -499,6 +540,7 @@ func (s *Store) AlterTable(txn access.Txn, id access.TableID, action access.Alte
 		return nil, err
 	}
 	defer t.unlockWrite()
+	delete(t.tables, id)
 	return s.db.AlterTable(id, action)
 }
 
@@ -508,6 +550,9 @@ func (s *Store) CreateIndex(txn access.Txn, schema *access.IndexSchema) (*access
 		return nil, err
 	}
 	defer t.unlockWrite()
+	if schema != nil {
+		delete(t.tables, schema.TableID)
+	}
 	return s.db.CreateIndex(schema)
 }
 
@@ -517,5 +562,6 @@ func (s *Store) DropIndex(txn access.Txn, tableID access.TableID, indexID access
 		return err
 	}
 	defer t.unlockWrite()
+	delete(t.tables, tableID)
 	return s.db.DropIndex(tableID, indexID)
 }

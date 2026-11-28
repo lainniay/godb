@@ -659,3 +659,24 @@ func TestStoreUncertainCommitClosesActiveTransactions(t *testing.T) {
 		t.Fatalf("%d snapshots retained after uncertain commit", n)
 	}
 }
+
+func TestBatchCallbackUncertainErrorRollsBack(t *testing.T) {
+	f := seedStoreSnapshot(t, 0, 0)
+	var key access.RowKey
+	err := f.store.Batch(func(txn access.Txn) error {
+		var err error
+		key, err = f.store.Insert(txn, f.table.ID, datum.Row{datum.IntValue(1), datum.TextValue("callback")})
+		if err != nil {
+			return err
+		}
+		return dberr.ErrCommitUncertain
+	})
+	if !errors.Is(err, dberr.ErrCommitUncertain) {
+		t.Fatalf("callback error = %v", err)
+	}
+	reader := beginStoreTest(t, f.store)
+	requireSnapshotRow(t, f.store, reader, f.table.ID, key, nil)
+	if err := f.store.Commit(reader); err != nil {
+		t.Fatal(err)
+	}
+}
