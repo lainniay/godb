@@ -745,3 +745,32 @@ func TestCatalogAddColumnPreflightAndBackfill(t *testing.T) {
 		t.Fatalf("index backfill row keys: %x", keys)
 	}
 }
+
+func TestTableMetaSizeMatchesEncoding(t *testing.T) {
+	m := testTableMeta()
+	for _, v := range []datum.Value{
+		datum.NullValue(), datum.IntValue(42), datum.FloatValue(1.5),
+		datum.TextValue("x\x00y"), datum.BoolValue(true),
+	} {
+		col := &m.columns[0]
+		col.Default = &v
+		if !v.IsNull() {
+			col.Type = v.Type
+		}
+		data, err := encodeTableMeta(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var size binaryWriter
+		if err := size.tableMeta(m); err != nil || size.size != uint64(len(data)) || size.data != nil {
+			t.Fatalf("size with %v = %d, want %d, error %v", v, size.size, len(data), err)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if err := checkTableMetaSize(m); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("checking metadata size allocated %.1f objects", allocs)
+	}
+}
