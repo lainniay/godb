@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync"
+	"sync/atomic"
 
 	"github.com/lainniay/godb/internal/access"
 	"github.com/lainniay/godb/internal/dberr"
@@ -115,10 +117,19 @@ func (db *Database) reserveCatalogIDs(table bool, indexes int) (access.TableID, 
 // Database 将表目录、系统 Schema 树和数据树的修改纳入同一 Arena 批次
 type Database struct {
 	readDatabase
-	arena     *physical.Arena
-	meta      physical.Page
-	directory tableDirectory
-	schemas   *BTree
+	arena       *physical.Arena
+	meta        physical.Page
+	directory   tableDirectory
+	schemas     *BTree
+	snapshotMu  sync.Mutex
+	latestRoots atomic.Pointer[snapshotRoots]
+}
+
+type snapshotRoots struct {
+	lsn        uint64
+	directory  physical.PageID
+	schemas    physical.PageID
+	schemaNode node
 }
 
 type readDatabase struct {
@@ -237,9 +248,7 @@ func (db *Database) snapshot() (*dbSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader, err := openReadDatabase(snapshotPageReader{
-		snapshot: snapshot,
-	})
+	reader, err := db.snapshotReader(snapshot)
 	if err != nil {
 		return nil, errors.Join(err, snapshot.Close())
 	}
@@ -249,32 +258,62 @@ func (db *Database) snapshot() (*dbSnapshot, error) {
 	}, nil
 }
 
-func openReadDatabase(pages pageReader) (readDatabase, error) {
-	var reader readDatabase
-	meta, err := pages.Page(0)
-	if err != nil {
-		return reader, err
+func (db *Database) snapshotReader(snapshot *physical.Snapshot) (readDatabase, error) {
+	var empty readDatabase
+	pages := snapshotPageReader{
+		snapshot: snapshot,
 	}
-	dirID, schemaID, err := readMetaRoots(meta)
-	if err != nil {
-		return reader, err
+	lsn := snapshot.LSN()
+	roots := db.latestRoots.Load()
+	if roots == nil || roots.lsn != lsn {
+		db.snapshotMu.Lock()
+		defer db.snapshotMu.Unlock()
+		roots = db.latestRoots.Load()
 	}
-	root, err := pages.Page(dirID)
-	if err != nil {
-		return reader, err
+	if roots == nil || roots.lsn != lsn {
+		meta, err := pages.Page(0)
+		if err != nil {
+			return empty, err
+		}
+		dirID, schemaID, err := readMetaRoots(meta)
+		if err != nil {
+			return empty, err
+		}
+		roots = &snapshotRoots{
+			lsn:       lsn,
+			directory: dirID,
+			schemas:   schemaID,
+		}
 	}
-	schemas, err := openReadBTree(pages, schemaID)
+	dir, err := pages.Page(roots.directory)
 	if err != nil {
-		return reader, err
+		return empty, err
+	}
+	root, err := pages.Page(roots.schemas)
+	if err != nil {
+		return empty, err
+	}
+	if roots.schemaNode == nil {
+		roots.schemaNode, err = readPageNode(root, keyBounds{})
+		if err != nil {
+			return empty, err
+		}
+		if latest := db.latestRoots.Load(); latest == nil || latest.lsn < lsn {
+			db.latestRoots.Store(roots)
+		}
 	}
 	return readDatabase{
 		pages: pages,
 		directory: &readTableDirectory{
 			reader:     pages,
-			rootPage:   root,
-			schemaRoot: schemaID,
+			rootPage:   dir,
+			schemaRoot: roots.schemas,
 		},
-		schemas: schemas,
+		schemas: &readBTree{
+			reader:   pages,
+			rootPage: root,
+			rootNode: roots.schemaNode,
+		},
 	}, nil
 }
 
@@ -393,7 +432,7 @@ func (d readTableDirectory) validateRoot() error {
 	if err != nil {
 		return err
 	}
-	seen := make(map[physical.PageID]bool)
+	seen := make(map[physical.PageID]struct{})
 	for i := range catalogSlotsPerPage {
 		id, err := d.readSlot(directorySlot(data, access.TableID(i)), d.rootPage.ID())
 		if err != nil {
@@ -402,13 +441,13 @@ func (d readTableDirectory) validateRoot() error {
 		if id == 0 {
 			continue
 		}
-		if seen[id] {
+		if _, duplicate := seen[id]; duplicate {
 			return fmt.Errorf("duplicate directory page %d: %w", id, dberr.ErrInvalidPage)
 		}
 		if _, err := d.reader.Page(id); err != nil {
 			return err
 		}
-		seen[id] = true
+		seen[id] = struct{}{}
 	}
 	return nil
 }
