@@ -368,3 +368,72 @@ func BenchmarkArenaSnapshotRead(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkSnapshotPageHistory(b *testing.B) {
+	for _, count := range []int{1, 128, 1024} {
+		b.Run(fmt.Sprintf("%dFrames", count), func(b *testing.B) {
+			a, pages, _ := seedBenchmarkArena(b, 2, Options{
+				DisableAutoCheckpoint: true,
+			})
+			snapshot, err := a.Snapshot()
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer snapshot.Close()
+			done := make([]<-chan error, count)
+			for i := range count {
+				if err := pages[1].Write([]byte{byte(i)}); err != nil {
+					b.Fatal(err)
+				}
+				done[i], err = a.CommitAsync()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			for _, result := range done {
+				if err := <-result; err != nil {
+					b.Fatal(err)
+				}
+			}
+			id := pages[0].ID()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := snapshot.Page(id); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCommitAsyncBacklog(b *testing.B) {
+	for _, count := range []int{1, 128, 1024} {
+		b.Run(fmt.Sprintf("%dStagedPages", count), func(b *testing.B) {
+			a, pages, _ := seedBenchmarkArena(b, count, Options{
+				DisableAutoCheckpoint: true,
+			})
+			for _, page := range pages {
+				if err := page.Write([]byte{1}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			a.wal.writeMu.Lock()
+			done, err := a.CommitAsync()
+			if err != nil {
+				a.wal.writeMu.Unlock()
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := a.CommitAsync(); err != nil {
+					a.wal.writeMu.Unlock()
+					b.Fatal(err)
+				}
+			}
+			a.wal.writeMu.Unlock()
+			if err := <-done; err != nil {
+				b.Fatal(err)
+			}
+		})
+	}
+}

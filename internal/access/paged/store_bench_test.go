@@ -172,3 +172,52 @@ func benchmarkReadSnapshotRow(f storeSnapshotFixture, txn access.Txn, row int, i
 	}
 	return iterator.Close()
 }
+
+func BenchmarkStoreBeginEnd(b *testing.B) {
+	f := seedStoreSnapshot(b, 128, 64)
+	b.ReportAllocs()
+	for b.Loop() {
+		txn, err := f.store.Begin()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := f.store.Commit(txn); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStoreRecordEdit(b *testing.B) {
+	for _, operation := range []string{"Update", "Delete"} {
+		b.Run(operation, func(b *testing.B) {
+			f := seedStoreSnapshot(b, 128, 64)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; {
+				txn, err := f.store.Begin()
+				if err != nil {
+					b.Fatal(err)
+				}
+				n := min(len(f.keys), b.N-i)
+				for j := range n {
+					if operation == "Delete" {
+						err = f.store.Delete(txn, f.table.ID, f.keys[j])
+					} else {
+						row := datum.Row{
+							f.rows[j][0],
+							datum.TextValue("replacement"),
+						}
+						err = f.store.Update(txn, f.table.ID, f.keys[j], row)
+					}
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := f.store.Rollback(txn); err != nil {
+					b.Fatal(err)
+				}
+				i += n
+			}
+		})
+	}
+}
