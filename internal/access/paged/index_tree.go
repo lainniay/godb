@@ -1,0 +1,443 @@
+package paged
+
+import (
+	"bytes"
+	"fmt"
+	"iter"
+	"os"
+	"slices"
+	"sort"
+
+	"github.com/lainniay/godb/internal/dberr"
+	"github.com/lainniay/godb/internal/physical"
+)
+
+// IndexTree 以固定根页保存变长索引键，页读写失败时调用方须回滚当前批次
+type IndexTree struct {
+	pages PageArena
+	root  physical.Page
+}
+
+type indexBounds struct {
+	lower       indexKey
+	upper       indexKey
+	strictLower bool
+}
+
+type indexTreeStep struct {
+	page   physical.Page
+	branch *indexInternalNode
+	child  int
+	bounds indexBounds
+}
+
+func (step indexTreeStep) childBounds(i int) indexBounds {
+	bounds := step.bounds
+	if i > 0 {
+		bounds.lower = step.branch.entries[i-1].key
+	}
+	if i < len(step.branch.entries) {
+		bounds.upper = step.branch.entries[i].key
+	}
+	return bounds
+}
+
+// CreateIndexTree 在当前批次分配一棵空索引树
+func CreateIndexTree(pages PageArena) (*IndexTree, error) {
+	root, err := pages.Alloc()
+	if err != nil {
+		return nil, err
+	}
+	var empty indexLeafNode
+	if err := writeIndexNode(root, &empty); err != nil {
+		return nil, err
+	}
+	return &IndexTree{
+		pages: pages,
+		root:  root,
+	}, nil
+}
+
+// OpenIndexTree 按持久化的根页号打开索引树
+func OpenIndexTree(pages PageArena, rootID physical.PageID) (*IndexTree, error) {
+	root, err := pages.Page(rootID)
+	if err != nil {
+		return nil, err
+	}
+	var bounds indexBounds
+	if _, err := readIndexNode(root, bounds); err != nil {
+		return nil, err
+	}
+	return &IndexTree{
+		pages: pages,
+		root:  root,
+	}, nil
+}
+
+// RootPageID 返回索引固定根页的页号
+func (t *IndexTree) RootPageID() physical.PageID {
+	return t.root.ID()
+}
+
+func writeIndexNode(page physical.Page, n indexNode) error {
+	return page.Write(encodeIndexNode(n))
+}
+
+func readIndexNode(page physical.Page, bounds indexBounds) (indexNode, error) {
+	data, err := page.Read()
+	if err != nil {
+		return nil, err
+	}
+	n, err := decodeIndexNode(page.ID(), data)
+	if err != nil {
+		return nil, fmt.Errorf("index tree page %d: %w", page.ID(), err)
+	}
+	leaf, isLeaf := n.(*indexLeafNode)
+	if isLeaf {
+		root := bounds.lower == nil && bounds.upper == nil
+		if root && leaf.hasNextLeaf || !root && len(leaf.keys) == 0 {
+			return nil, fmt.Errorf("invalid index leaf at page %d", page.ID())
+		}
+		if len(leaf.keys) == 0 {
+			return leaf, nil
+		}
+	}
+	if bounds.lower != nil {
+		order := bytes.Compare(n.keyAt(0), bounds.lower)
+		// 内部页首个分隔键左侧还有子树，必须留出严格小于它的范围
+		if order < 0 || order == 0 && (!isLeaf || bounds.strictLower) {
+			return nil, fmt.Errorf("page %d outside index parent key range", page.ID())
+		}
+	}
+	if bounds.upper != nil && bytes.Compare(n.keyAt(n.keyCount()-1), bounds.upper) >= 0 {
+		return nil, fmt.Errorf("page %d outside index parent key range", page.ID())
+	}
+	return n, nil
+}
+
+func (t *IndexTree) locate(key []byte) ([]indexTreeStep, physical.Page, *indexLeafNode, error) {
+	var path []indexTreeStep
+	var bounds indexBounds
+	page := t.root
+	for {
+		n, err := readIndexNode(page, bounds)
+		if err != nil {
+			return nil, page, nil, err
+		}
+		if leaf, ok := n.(*indexLeafNode); ok {
+			return path, page, leaf, nil
+		}
+		branch := n.(*indexInternalNode)
+		i := sort.Search(len(branch.entries), func(i int) bool {
+			return bytes.Compare(branch.entries[i].key, key) > 0
+		})
+		step := indexTreeStep{
+			page:   page,
+			branch: branch,
+			child:  i,
+			bounds: bounds,
+		}
+		path = append(path, step)
+		page, err = t.pages.Page(branch.childAt(i))
+		if err != nil {
+			return nil, page, nil, err
+		}
+		bounds = step.childBounds(i)
+	}
+}
+
+func checkIndexKeySize(key []byte) error {
+	if len(key) == 0 || len(key) > maxIndexKeySize {
+		return fmt.Errorf("index key length %d outside [1, %d]: %w", len(key), maxIndexKeySize, os.ErrInvalid)
+	}
+	return nil
+}
+
+// Add 插入一个完整索引键，重复键返回 ErrDuplicateKey
+func (t *IndexTree) Add(key []byte) error {
+	if err := checkIndexKeySize(key); err != nil {
+		return err
+	}
+	return t.add(key)
+}
+
+func (t *IndexTree) add(key []byte) error {
+	path, page, leaf, err := t.locate(key)
+	if err != nil {
+		return err
+	}
+	i, found := indexKeyPosition(leaf.keys, key)
+	if found {
+		return dberr.ErrDuplicateKey
+	}
+	leaf.keys = slices.Insert(leaf.keys, i, indexKey(key))
+	return t.finishEdit(path, page, leaf, false)
+}
+
+func indexKeyPosition(keys []indexKey, key []byte) (int, bool) {
+	return slices.BinarySearchFunc(keys, key, func(candidate indexKey, target []byte) int {
+		return bytes.Compare(candidate, target)
+	})
+}
+
+// Delete 删除完整索引键，缺失时返回 ErrRowNotFound
+func (t *IndexTree) Delete(key []byte) error {
+	path, page, leaf, err := t.locate(key)
+	if err != nil {
+		return err
+	}
+	i, found := indexKeyPosition(leaf.keys, key)
+	if !found {
+		return dberr.ErrRowNotFound
+	}
+	leaf.keys = slices.Delete(leaf.keys, i, i+1)
+	return t.finishEdit(path, page, leaf, true)
+}
+
+func (t *IndexTree) finishEdit(path []indexTreeStep, page physical.Page, n indexNode, shrink bool) error {
+	for {
+		size := n.state()
+		if len(path) == 0 {
+			if size == nodeOverflow {
+				parent, err := t.splitRoot(page, n)
+				if err != nil {
+					return err
+				}
+				n = parent
+				continue
+			}
+			if root, ok := n.(*indexInternalNode); ok && len(root.entries) == 0 {
+				return t.collapseRoot(page, root.firstChild)
+			}
+			return writeIndexNode(page, n)
+		}
+		parent := path[len(path)-1]
+		path = path[:len(path)-1]
+		switch {
+		case size == nodeOverflow:
+			if err := t.splitPages(parent, page, n); err != nil {
+				return err
+			}
+		case shrink && size == nodeUnderfull:
+			if err := t.repairChild(parent, page, n); err != nil {
+				return err
+			}
+		default:
+			return writeIndexNode(page, n)
+		}
+		page, n = parent.page, parent.branch
+	}
+}
+
+func (t *IndexTree) splitRoot(page physical.Page, n indexNode) (*indexInternalNode, error) {
+	left, err := t.pages.Alloc()
+	if err != nil {
+		return nil, err
+	}
+	if indexNodeReferences(n, left.ID()) {
+		return nil, fmt.Errorf("unallocated page %d already referenced by index root", left.ID())
+	}
+	parent := indexTreeStep{
+		page: page,
+		branch: &indexInternalNode{
+			firstChild: left.ID(),
+		},
+	}
+	if err := t.splitPages(parent, left, n); err != nil {
+		return nil, err
+	}
+	return parent.branch, nil
+}
+
+func indexNodeReferences(n indexNode, id physical.PageID) bool {
+	switch n := n.(type) {
+	case *indexLeafNode:
+		return n.hasNextLeaf && n.nextLeaf == id
+	case *indexInternalNode:
+		return n.firstChild == id || slices.ContainsFunc(n.entries, func(entry indexBranchEntry) bool {
+			return entry.child == id
+		})
+	default:
+		panic("unknown index node")
+	}
+}
+
+func (t *IndexTree) splitPages(parent indexTreeStep, page physical.Page, n indexNode) error {
+	for {
+		right, err := t.pages.Alloc()
+		if err != nil {
+			return err
+		}
+		rightID := right.ID()
+		if indexNodeReferences(parent.branch, rightID) || indexNodeReferences(n, rightID) {
+			return fmt.Errorf("unallocated page %d already referenced by index tree", rightID)
+		}
+		peer, separator := splitIndexNode(n, rightID)
+		parent.branch.entries = slices.Insert(parent.branch.entries, parent.child, indexBranchEntry{
+			key:   separator,
+			child: rightID,
+		})
+		if err := writeIndexNode(page, n); err != nil {
+			return err
+		}
+		if peer.state() != nodeOverflow {
+			return writeIndexNode(right, peer)
+		}
+		page, n = right, peer
+		parent.child++
+	}
+}
+
+func (t *IndexTree) collapseRoot(root physical.Page, childID physical.PageID) error {
+	child, err := t.pages.Page(childID)
+	if err != nil {
+		return err
+	}
+	var bounds indexBounds
+	n, err := readIndexNode(child, bounds)
+	if err != nil {
+		return err
+	}
+	if err := writeIndexNode(root, n); err != nil {
+		return err
+	}
+	return child.Free()
+}
+
+func (t *IndexTree) repairChild(parent indexTreeStep, page physical.Page, n indexNode) error {
+	for _, i := range [...]int{parent.child - 1, parent.child + 1} {
+		if i < 0 || i > len(parent.branch.entries) {
+			continue
+		}
+		sibling, err := t.pages.Page(parent.branch.childAt(i))
+		if err != nil {
+			return err
+		}
+		peer, err := readIndexNode(sibling, parent.childBounds(i))
+		if err != nil {
+			return err
+		}
+		leftPage, rightPage, left, right := page, sibling, n, peer
+		take := takeIndexFromRight
+		if i < parent.child {
+			leftPage, rightPage, left, right = sibling, page, peer, n
+			take = takeIndexFromLeft
+		}
+		if err := checkIndexSiblings(left, right, rightPage.ID()); err != nil {
+			return err
+		}
+		at := min(parent.child, i)
+		separator := &parent.branch.entries[at].key
+		if mergeIndexNodes(left, right, *separator) {
+			parent.branch.entries = slices.Delete(parent.branch.entries, at, at+1)
+			if err := writeIndexNode(leftPage, left); err != nil {
+				return err
+			}
+			return rightPage.Free()
+		}
+		borrowed := false
+		for n.state() == nodeUnderfull && take(left, right, separator) {
+			borrowed = true
+		}
+		if borrowed {
+			if err := writeIndexNode(sibling, peer); err != nil {
+				return err
+			}
+		}
+		if n.state() == nodeNormal {
+			break
+		}
+	}
+	return writeIndexNode(page, n)
+}
+
+func checkIndexSiblings(left, right indexNode, rightID physical.PageID) error {
+	if leaf, ok := left.(*indexLeafNode); ok {
+		if _, ok := right.(*indexLeafNode); !ok || !leaf.hasNextLeaf || leaf.nextLeaf != rightID {
+			return fmt.Errorf("invalid index leaf sibling at page %d", rightID)
+		}
+	} else if _, ok := right.(*indexInternalNode); !ok {
+		return fmt.Errorf("invalid index branch sibling at page %d", rightID)
+	}
+	return nil
+}
+
+// Scan 按完整索引键升序遍历 [lower, upper)，nil 表示该端无界
+// 边界取调用时的值，迭代期间调用方须避免修改同一棵树
+func (t *IndexTree) Scan(lower, upper []byte) iter.Seq2[[]byte, error] {
+	start, end := bytes.Clone(lower), bytes.Clone(upper)
+	return func(yield func([]byte, error) bool) {
+		if end != nil && bytes.Compare(start, end) >= 0 {
+			return
+		}
+		_, _, leaf, err := t.locate(start)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		i, _ := indexKeyPosition(leaf.keys, start)
+		for {
+			for ; i < len(leaf.keys); i++ {
+				key := leaf.keys[i]
+				if end != nil && bytes.Compare(key, end) >= 0 {
+					return
+				}
+				if !yield(bytes.Clone(key), nil) {
+					return
+				}
+			}
+			if !leaf.hasNextLeaf {
+				return
+			}
+			page, err := t.pages.Page(leaf.nextLeaf)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			bounds := indexBounds{
+				lower:       leaf.keys[len(leaf.keys)-1],
+				strictLower: true,
+			}
+			next, err := readIndexNode(page, bounds)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			peer, ok := next.(*indexLeafNode)
+			if !ok {
+				yield(nil, fmt.Errorf("invalid successor index leaf at page %d", page.ID()))
+				return
+			}
+			leaf, i = peer, 0
+		}
+	}
+}
+
+// Drop 后序释放索引树全部页，中途失败时调用方须回滚当前批次
+func (t *IndexTree) Drop() error {
+	var bounds indexBounds
+	return t.dropSubtree(t.root, bounds)
+}
+
+func (t *IndexTree) dropSubtree(page physical.Page, bounds indexBounds) error {
+	n, err := readIndexNode(page, bounds)
+	if err != nil {
+		return err
+	}
+	if branch, ok := n.(*indexInternalNode); ok {
+		step := indexTreeStep{
+			branch: branch,
+			bounds: bounds,
+		}
+		for i := range len(branch.entries) + 1 {
+			child, err := t.pages.Page(branch.childAt(i))
+			if err != nil {
+				return err
+			}
+			if err := t.dropSubtree(child, step.childBounds(i)); err != nil {
+				return err
+			}
+		}
+	}
+	return page.Free()
+}

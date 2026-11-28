@@ -153,7 +153,7 @@ go test -v ./internal/execution
 
 ## 五、统一错误契约（`internal/dberr`）
 
-跨层错误统一使用 `internal/dberr/errors.go` 中的 17 个哨兵错误，并通过 `errors.Is` 判断：
+跨层错误统一使用 `internal/dberr/errors.go` 中的哨兵错误，并通过 `errors.Is` 判断：
 
 | 分类 | 哨兵错误 | 典型场景 |
 | :--- | :--- | :--- |
@@ -161,6 +161,7 @@ go test -v ./internal/execution
 | **行与数据不变量** | `ErrRowNotFound`、`ErrDuplicateKey`、`ErrNotNullViolation` | 失效 `RowKey`、违反 `PRIMARY KEY` / `UNIQUE` 或 `NOT NULL` |
 | **类型与模式** | `ErrTypeMismatch`、`ErrSchemaMismatch`、`ErrSchemaConflict` | 表达式类型非法、写入行与 Schema 不匹配、计划 `SchemaVersion` 过期 |
 | **能力与操作** | `ErrUnsupportedOp` | 不支持的索引能力或操作类型 |
+| **物理页生命周期** | `ErrArenaClosed`、`ErrInvalidPage` | Arena 已关闭，页号无效或页句柄已失效 |
 | **事务状态** | `ErrTxnAborted`、`ErrTxnClosed`、`ErrTxnConflict`、`ErrCommitUncertain` | 事务已 Abort、复用已关闭事务、事务冲突、提交结果不确定 |
 
 ---

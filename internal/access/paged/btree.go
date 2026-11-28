@@ -1,0 +1,529 @@
+package paged
+
+import (
+	"bytes"
+	"fmt"
+	"iter"
+	"os"
+	"slices"
+	"sort"
+
+	"github.com/lainniay/godb/internal/dberr"
+	"github.com/lainniay/godb/internal/physical"
+)
+
+// PageArena 提供数据库入口已校验的 4096 字节页，提交和回滚由调用方统一管理
+type PageArena interface {
+	Alloc() (physical.Page, error)
+	Page(physical.PageID) (physical.Page, error)
+}
+
+// BTree 使用固定根页保存单表的 8 字节 RowKey 和编码行
+// 写操作遇到页分配或读写错误后，调用方应回滚当前 Arena 批次
+type BTree struct {
+	pages PageArena
+	root  physical.Page
+}
+
+type treeStep struct {
+	page   physical.Page
+	branch *internalNode
+	index  int
+	bounds keyBounds
+}
+
+type keyBounds struct {
+	lower, upper *TreeKey
+}
+
+func (step treeStep) childBounds(i int) keyBounds {
+	bounds := step.bounds
+	if i > 0 {
+		bounds.lower = &step.branch.entries[i-1].key
+	}
+	if i < len(step.branch.entries) {
+		bounds.upper = &step.branch.entries[i].key
+	}
+	return bounds
+}
+
+func (b keyBounds) contains(n node) bool {
+	var last TreeKey
+	switch n := n.(type) {
+	case *leafNode:
+		if len(n.entries) == 0 {
+			return true
+		}
+		if b.lower != nil && n.entries[0].Key.compare(*b.lower) < 0 {
+			return false
+		}
+		last = n.entries[len(n.entries)-1].Key
+	case *internalNode:
+		last = n.entries[len(n.entries)-1].key
+		// 首个分隔键左边还有一个子树，因此必须严格大于下界，沿路径回到祖先也会越界
+		if b.lower != nil && n.entries[0].key.compare(*b.lower) <= 0 {
+			return false
+		}
+	default:
+		panic("unknown node type")
+	}
+	return b.upper == nil || last.compare(*b.upper) < 0
+}
+
+// CreateBTree 在当前批次分配空树，根页引用随同该批次提交
+func CreateBTree(pages PageArena) (*BTree, error) {
+	root, err := pages.Alloc()
+	if err != nil {
+		return nil, err
+	}
+	var empty leafNode
+	if err := writeNode(root, &empty); err != nil {
+		return nil, err
+	}
+	return &BTree{
+		pages: pages,
+		root:  root,
+	}, nil
+}
+
+// OpenBTree 按同一数据库中保存的根页号打开树
+func OpenBTree(pages PageArena, rootID physical.PageID) (*BTree, error) {
+	root, err := pages.Page(rootID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := readPageNode(root); err != nil {
+		return nil, err
+	}
+	return &BTree{
+		pages: pages,
+		root:  root,
+	}, nil
+}
+
+// RootPageID 返回可由表目录持久保存的根页号
+func (t *BTree) RootPageID() physical.PageID {
+	return t.root.ID()
+}
+
+// Find 返回行数据的独立副本，键缺失时返回 (nil, false, nil)
+func (t *BTree) Find(key TreeKey) ([]byte, bool, error) {
+	_, _, leaf, err := t.locate(key)
+	if err != nil {
+		return nil, false, err
+	}
+	i, found := leaf.position(key)
+	if !found {
+		return nil, false, nil
+	}
+	return bytes.Clone(leaf.entries[i].Row), true, nil
+}
+
+func (n *leafNode) position(key TreeKey) (int, bool) {
+	return slices.BinarySearchFunc(n.entries, key, func(entry Entry, target TreeKey) int {
+		return entry.Key.compare(target)
+	})
+}
+
+func (t *BTree) locate(key TreeKey) ([]treeStep, physical.Page, *leafNode, error) {
+	var path []treeStep
+	page := t.root
+	var bounds keyBounds
+	for {
+		n, err := readPageNode(page)
+		if err != nil {
+			return nil, page, nil, err
+		}
+		if !bounds.contains(n) {
+			return nil, page, nil, fmt.Errorf("page %d outside parent key range", page.ID())
+		}
+		switch n := n.(type) {
+		case *leafNode:
+			return path, page, n, nil
+		case *internalNode:
+			i := sort.Search(len(n.entries), func(i int) bool {
+				return n.entries[i].key.compare(key) > 0
+			})
+			step := treeStep{
+				page:   page,
+				branch: n,
+				index:  i,
+				bounds: bounds,
+			}
+			path = append(path, step)
+			bounds = step.childBounds(i)
+			page, err = t.pages.Page(n.childAt(i))
+			if err != nil {
+				return nil, page, nil, err
+			}
+		default:
+			panic("unknown node type")
+		}
+	}
+}
+
+func (t *BTree) readNode(id physical.PageID) (physical.Page, node, error) {
+	page, err := t.pages.Page(id)
+	if err != nil {
+		return page, nil, err
+	}
+	n, err := readPageNode(page)
+	return page, n, err
+}
+
+func readPageNode(page physical.Page) (node, error) {
+	data, err := page.Read()
+	if err != nil {
+		return nil, err
+	}
+	n, err := decodeNode(page.ID(), data)
+	if err != nil {
+		return nil, fmt.Errorf("B+ tree page %d: %w", page.ID(), err)
+	}
+	return n, nil
+}
+
+func writeNode(page physical.Page, n node) error {
+	return page.Write(encodeNode(n))
+}
+
+func checkRowSize(row []byte) error {
+	if len(row) > leafCapacity-leafEntryOverhead {
+		return fmt.Errorf("row length %d exceeds maximum %d: %w", len(row), leafCapacity-leafEntryOverhead, os.ErrInvalid)
+	}
+	return nil
+}
+
+// Add 在当前批次插入一行，重复键返回 ErrDuplicateKey
+func (t *BTree) Add(key TreeKey, row []byte) error {
+	if err := checkRowSize(row); err != nil {
+		return err
+	}
+	return t.add(key, row)
+}
+
+func (t *BTree) add(key TreeKey, row []byte) error {
+	path, page, leaf, err := t.locate(key)
+	if err != nil {
+		return err
+	}
+	i, found := leaf.position(key)
+	if found {
+		return dberr.ErrDuplicateKey
+	}
+	leaf.entries = slices.Insert(leaf.entries, i, Entry{
+		Key: key,
+		Row: row,
+	})
+	return t.finishGrowth(path, page, leaf)
+}
+
+// Update 按原键替换行内容，键缺失时返回 ErrRowNotFound
+func (t *BTree) Update(key TreeKey, row []byte) error {
+	if err := checkRowSize(row); err != nil {
+		return err
+	}
+	return t.update(key, row)
+}
+
+func (t *BTree) update(key TreeKey, row []byte) error {
+	path, page, leaf, err := t.locate(key)
+	if err != nil {
+		return err
+	}
+	i, found := leaf.position(key)
+	if !found {
+		return dberr.ErrRowNotFound
+	}
+	oldSize := len(leaf.entries[i].Row)
+	leaf.entries[i].Row = row
+	switch {
+	case len(row) > oldSize:
+		return t.finishGrowth(path, page, leaf)
+	case len(row) < oldSize:
+		return t.finishShrink(path, page, leaf)
+	default:
+		return writeNode(page, leaf)
+	}
+}
+
+func (t *BTree) finishGrowth(path []treeStep, page physical.Page, n node) error {
+	for n.state() == nodeOverflow {
+		var parent treeStep
+		if len(path) == 0 {
+			left, err := t.pages.Alloc()
+			if err != nil {
+				return err
+			}
+			parent.page = page
+			parent.branch = &internalNode{
+				firstChild: left.ID(),
+			}
+			page = left
+		} else {
+			parent = path[len(path)-1]
+			path = path[:len(path)-1]
+		}
+		if err := t.splitPages(parent, page, n); err != nil {
+			return err
+		}
+		page, n = parent.page, parent.branch
+	}
+	return writeNode(page, n)
+}
+
+func (t *BTree) splitPages(parent treeStep, page physical.Page, n node) error {
+	for {
+		var cut int
+		switch child := n.(type) {
+		case *leafNode:
+			cut = leafSplitIndex(child.entries)
+		case *internalNode:
+			cut = child.childCount()/2 - 1
+		default:
+			panic("unknown node type")
+		}
+		rightPage, err := t.pages.Alloc()
+		if err != nil {
+			return err
+		}
+		rightID := rightPage.ID()
+		for i := range parent.branch.childCount() {
+			if parent.branch.childAt(i) == rightID {
+				return fmt.Errorf("unallocated page %d already referenced by parent", rightID)
+			}
+		}
+		right := parent.branch.splitChild(parent.index, n, cut, rightID)
+		if err := writeNode(page, n); err != nil {
+			return err
+		}
+		page, n = rightPage, right
+		if n.state() != nodeOverflow {
+			return writeNode(page, n)
+		}
+		parent.index++
+	}
+}
+
+func leafSplitIndex(entries []Entry) int {
+	total := 0
+	for _, entry := range entries {
+		total += leafEntryOverhead + len(entry.Row)
+	}
+	best, bestSize, used := 0, total+1, 0
+	for i, entry := range entries {
+		used += leafEntryOverhead + len(entry.Row)
+		if used > leafCapacity {
+			break
+		}
+		// 若无法一次分成两页，取能装下的最长前缀，余下的记录再分一次
+		if size := max(used, total-used); size < bestSize {
+			best, bestSize = i+1, size
+		}
+	}
+	return best
+}
+
+// Delete 在当前批次删除一行，键缺失时返回 ErrRowNotFound
+func (t *BTree) Delete(key TreeKey) error {
+	path, page, leaf, err := t.locate(key)
+	if err != nil {
+		return err
+	}
+	i, found := leaf.position(key)
+	if !found {
+		return dberr.ErrRowNotFound
+	}
+	leaf.entries = slices.Delete(leaf.entries, i, i+1)
+	return t.finishShrink(path, page, leaf)
+}
+
+func (t *BTree) finishShrink(path []treeStep, page physical.Page, n node) error {
+	for len(path) > 0 && n.state() == nodeUnderfull {
+		parent := path[len(path)-1]
+		if err := t.repairChild(parent, page, n); err != nil {
+			return err
+		}
+		path = path[:len(path)-1]
+		page, n = parent.page, parent.branch
+	}
+	if root, ok := n.(*internalNode); ok && len(path) == 0 && len(root.entries) == 0 {
+		child, replacement, err := t.readNode(root.firstChild)
+		if err != nil {
+			return err
+		}
+		if err := writeNode(page, replacement); err != nil {
+			return err
+		}
+		return child.Free()
+	}
+	return writeNode(page, n)
+}
+
+func (t *BTree) repairChild(step treeStep, page physical.Page, n node) error {
+	parent, i := step.branch, step.index
+	for _, j := range [...]int{i - 1, i + 1} {
+		if j < 0 || j >= parent.childCount() {
+			continue
+		}
+		siblingPage, sibling, err := t.readSibling(step, j, n)
+		if err != nil {
+			return err
+		}
+		leftPage, rightPage, left, right := page, siblingPage, n, sibling
+		take := parent.takeFromRight
+		if j < i {
+			leftPage, rightPage, left, right = siblingPage, page, sibling, n
+			take = parent.takeFromLeft
+		}
+		sepIndex := min(i, j)
+		if parent.mergeChildren(sepIndex, left, right) {
+			if err := writeNode(leftPage, left); err != nil {
+				return err
+			}
+			return rightPage.Free()
+		}
+		taken := false
+		for n.state() == nodeUnderfull && take(sepIndex, left, right) {
+			taken = true
+		}
+		if taken {
+			if err := writeNode(siblingPage, sibling); err != nil {
+				return err
+			}
+		}
+		if n.state() == nodeNormal {
+			break
+		}
+	}
+	// 变长行不可拆分，两侧均无法借出或合并时保留未满半页的叶节点
+	return writeNode(page, n)
+}
+
+func (t *BTree) readSibling(parent treeStep, index int, child node) (physical.Page, node, error) {
+	id := parent.branch.childAt(index)
+	page, sibling, err := t.readNode(id)
+	if err != nil {
+		return page, nil, err
+	}
+	if !parent.childBounds(index).contains(sibling) {
+		return page, nil, fmt.Errorf("sibling %d outside parent key range", id)
+	}
+	switch current := child.(type) {
+	case *leafNode:
+		peer, ok := sibling.(*leafNode)
+		if !ok {
+			return page, nil, fmt.Errorf("sibling %d must be a leaf", id)
+		}
+		left, rightID := current, id
+		if index < parent.index {
+			left, rightID = peer, parent.branch.childAt(parent.index)
+		}
+		if !left.hasNextLeaf || left.nextLeaf != rightID {
+			return page, nil, fmt.Errorf("leaf chain does not lead to sibling %d", rightID)
+		}
+	case *internalNode:
+		if _, ok := sibling.(*internalNode); !ok {
+			return page, nil, fmt.Errorf("sibling %d must be an internal node", id)
+		}
+	default:
+		panic("unknown node type")
+	}
+	return page, sibling, nil
+}
+
+// Entry 包含稳定行键及其编码后的行数据
+type Entry struct {
+	Key TreeKey
+	Row []byte
+}
+
+// Scan 按键升序遍历 [lower, upper)，nil 表示该端无界，首次读页出错时返回错误并结束遍历
+// 边界取调用时的值，扫描期间应保持当前批次有效，避免修改同一棵树
+func (t *BTree) Scan(lower, upper *TreeKey) iter.Seq2[Entry, error] {
+	var start, end TreeKey
+	if lower != nil {
+		start = *lower
+	}
+	hasEnd := upper != nil
+	if hasEnd {
+		end = *upper
+	}
+	return func(yield func(Entry, error) bool) {
+		var empty Entry
+		if hasEnd && start.compare(end) >= 0 {
+			return
+		}
+		_, page, leaf, err := t.locate(start)
+		if err != nil {
+			yield(empty, err)
+			return
+		}
+		if len(leaf.entries) == 0 {
+			if page.ID() != t.RootPageID() || leaf.hasNextLeaf {
+				yield(empty, fmt.Errorf("unexpected empty leaf at page %d", page.ID()))
+			}
+			return
+		}
+		i, _ := leaf.position(start)
+		for {
+			last := leaf.entries[len(leaf.entries)-1].Key
+			for ; i < len(leaf.entries); i++ {
+				entry := leaf.entries[i]
+				if hasEnd && entry.Key.compare(end) >= 0 {
+					return
+				}
+				if !yield(entry, nil) {
+					return
+				}
+			}
+			if !leaf.hasNextLeaf {
+				return
+			}
+			id := leaf.nextLeaf
+			_, next, err := t.readNode(id)
+			if err != nil {
+				yield(empty, err)
+				return
+			}
+			peer, ok := next.(*leafNode)
+			if !ok || len(peer.entries) == 0 || last.compare(peer.entries[0].Key) >= 0 {
+				yield(empty, fmt.Errorf("invalid successor leaf at page %d", id))
+				return
+			}
+			leaf, i = peer, 0
+		}
+	}
+}
+
+// Drop 在当前 Arena 批次释放整棵树，包含根页；中途失败时调用方须回滚该批次
+func (t *BTree) Drop() error {
+	var bounds keyBounds
+	return t.dropSubtree(t.root, bounds)
+}
+
+func (t *BTree) dropSubtree(page physical.Page, bounds keyBounds) error {
+	n, err := readPageNode(page)
+	if err != nil {
+		return err
+	}
+	if !bounds.contains(n) {
+		return fmt.Errorf("page %d outside parent key range", page.ID())
+	}
+	if branch, ok := n.(*internalNode); ok {
+		step := treeStep{
+			branch: branch,
+			bounds: bounds,
+		}
+		for i := range branch.childCount() {
+			child, err := t.pages.Page(branch.childAt(i))
+			if err != nil {
+				return err
+			}
+			if err := t.dropSubtree(child, step.childBounds(i)); err != nil {
+				return err
+			}
+		}
+	}
+	return page.Free()
+}

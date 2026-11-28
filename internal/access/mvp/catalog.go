@@ -87,6 +87,7 @@ func (s *Store) CreateTable(txn access.Txn, schema *access.TableSchema) (*access
 
 	seenCols := make(map[string]bool, len(schema.Columns))
 	cols := make([]access.ColumnSchema, len(schema.Columns))
+	var pkColIDs []access.ColumnID
 	for i, col := range schema.Columns {
 		if col.Name == "" {
 			return nil, dberr.ErrSchemaMismatch
@@ -103,12 +104,15 @@ func (s *Store) CreateTable(txn access.Txn, schema *access.TableSchema) (*access
 		cp.ID = access.ColumnID(i + 1)
 		if cp.PrimaryKey {
 			cp.NotNull = true
-			cp.Unique = true
+			pkColIDs = append(pkColIDs, cp.ID)
 		}
 		if err := validateColumnDefault(cp); err != nil {
 			return nil, err
 		}
 		cols[i] = cp
+	}
+	if len(pkColIDs) == 1 {
+		cols[pkColIDs[0]-1].Unique = true
 	}
 
 	mt.state.nextTableID++
@@ -126,12 +130,6 @@ func (s *Store) CreateTable(txn access.Txn, schema *access.TableSchema) (*access
 		indexes:      make(map[access.IndexID]*indexData),
 	}
 
-	var pkColIDs []access.ColumnID
-	for _, col := range cols {
-		if col.PrimaryKey {
-			pkColIDs = append(pkColIDs, col.ID)
-		}
-	}
 	if len(pkColIDs) > 0 {
 		if _, err := createIndexOnTable(mt.state, tbl, &access.IndexSchema{
 			TableID:   created.ID,
@@ -146,7 +144,7 @@ func (s *Store) CreateTable(txn access.Txn, schema *access.TableSchema) (*access
 		}
 	}
 	for _, col := range cols {
-		if col.Unique && !col.PrimaryKey {
+		if col.Unique && (!col.PrimaryKey || len(pkColIDs) > 1) {
 			if _, err := createIndexOnTable(mt.state, tbl, &access.IndexSchema{
 				TableID: created.ID,
 				Name:    "uq_" + created.Name + "_" + col.Name,
@@ -262,6 +260,11 @@ func alterAddColumn(st *dbState, tbl *tableData, col access.ColumnSchema) error 
 	if err := validateColumnDefault(cp); err != nil {
 		return err
 	}
+	if cp.PrimaryKey && slices.ContainsFunc(tbl.schema.Columns, func(column access.ColumnSchema) bool {
+		return column.PrimaryKey
+	}) {
+		return dberr.ErrIndexAlreadyExists
+	}
 
 	fill := datum.NullValue()
 	if cp.Default != nil {
@@ -318,9 +321,14 @@ func alterDropColumn(tbl *tableData, colName string) error {
 		return dberr.ErrSchemaMismatch
 	}
 
-	droppedColID := tbl.schema.Columns[idx].ID
-	dropIndexesReferencingColumn(tbl, droppedColID)
+	dropped := tbl.schema.Columns[idx]
+	dropIndexesReferencingColumn(tbl, dropped.ID)
 	tbl.schema.Columns = slices.Delete(tbl.schema.Columns, idx, idx+1)
+	if dropped.PrimaryKey {
+		for i := range tbl.schema.Columns {
+			tbl.schema.Columns[i].PrimaryKey = false
+		}
+	}
 	for rowID, row := range tbl.rows {
 		nextRow := make(datum.Row, 0, len(row)-1)
 		nextRow = append(nextRow, row[:idx]...)
