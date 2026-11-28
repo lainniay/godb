@@ -133,7 +133,14 @@ func TestBufferPoolPromotesFlushedVersion(t *testing.T) {
 		t.Fatalf("older version = %q, %v", got, ok)
 	}
 
-	pool.promoteToBase(id, flushed.lsn, []uint64{older.lsn, flushed.lsn})
+	pool.promoteToBase(id, []pageVersion{
+		{
+			lsn: older.lsn,
+		},
+		{
+			lsn: flushed.lsn,
+		},
+	})
 	if got, ok := pool.get(base); !ok || string(got) != "flushed" {
 		t.Fatalf("promoted base = %q, %v", got, ok)
 	}
@@ -150,7 +157,11 @@ func TestBufferPoolPromotesFlushedVersion(t *testing.T) {
 		t.Fatalf("newer version after truncation = %q, %v", got, ok)
 	}
 
-	pool.invalidateVersions(id, []uint64{newer.lsn})
+	pool.invalidateVersions(id, []pageVersion{
+		{
+			lsn: newer.lsn,
+		},
+	})
 	if got, ok := pool.get(newer); ok {
 		t.Fatalf("invalidated newer key still caches %q", got)
 	}
@@ -213,7 +224,11 @@ func TestBufferPoolConcurrentAccess(t *testing.T) {
 					got[1] ^= 0xff
 				}
 				if i%7 == 0 {
-					pool.invalidateVersions(id, []uint64{key.lsn})
+					pool.invalidateVersions(id, []pageVersion{
+						{
+							lsn: key.lsn,
+						},
+					})
 				}
 				if i%31 == 0 {
 					pool.invalidateBaseFrom(capacity)

@@ -61,6 +61,7 @@ type Arena struct {
 	pageCount      uint64
 	pending        map[PageID][]byte
 	staged         stagedState
+	stagedMu       sync.RWMutex
 	stagedPages    map[PageID]stagedPage
 	free           pageSet
 	generations    map[PageID]uint64
@@ -95,6 +96,7 @@ type walStore struct {
 	committed      walBase
 	end            int64
 	versions       map[PageID][]pageVersion
+	freeHistory    map[PageID][]freeVersion
 	frames         []walFrameMeta
 	readers        map[uint64]int
 	readerCount    int
@@ -114,7 +116,6 @@ type walFailure struct {
 type stagedState struct {
 	lsn       atomic.Uint64
 	pageCount uint64
-	free      pageSet
 }
 
 type stagedPage struct {
@@ -165,7 +166,6 @@ func newArena(file *os.File, path string, sb superblock, free pageSet, opts Opti
 		pending:   make(map[PageID][]byte),
 		staged: stagedState{
 			pageCount: sb.pageCount,
-			free:      maps.Clone(free),
 		},
 		stagedPages: make(map[PageID]stagedPage),
 		free:        free,
@@ -183,10 +183,11 @@ func newArena(file *os.File, path string, sb superblock, free pageSet, opts Opti
 				pageCount: sb.pageCount,
 				free:      maps.Clone(free),
 			},
-			versions: make(map[PageID][]pageVersion),
-			readers:  make(map[uint64]int),
-			super:    sb,
-			diskGen:  sb.generation,
+			versions:    make(map[PageID][]pageVersion),
+			freeHistory: make(map[PageID][]freeVersion),
+			readers:     make(map[uint64]int),
+			super:       sb,
+			diskGen:     sb.generation,
 		},
 		pool:      newBufferPool(pages, opts.BufferPoolShards),
 		flushCh:   make(chan *flushRequest, max(2*opts.GroupCommitMaxBatch, 128)),
@@ -421,7 +422,6 @@ func (a *Arena) Rollback() error {
 	a.pageCount = a.staged.pageCount
 	clear(a.before)
 	clear(a.pending)
-	a.pruneStagedPages()
 	return nil
 }
 
@@ -448,27 +448,20 @@ func (a *Arena) CommitAsync() (<-chan error, error) {
 	if failure := a.wal.failure.Load(); failure != nil {
 		return nil, failure.err
 	}
-	a.pruneStagedPages()
 	if len(a.pending) == 0 && len(a.before) == 0 {
 		return emptyCommitResult, nil
 	}
-	dirty := make(map[PageID][]byte, len(a.pending))
-	for id, data := range a.pending {
-		if !a.free.contains(id) {
-			dirty[id] = data
-		}
-	}
 	var removed, added []PageID
-	for id := range a.before {
-		wasFree, isFree := a.staged.free.contains(id), a.free.contains(id)
+	for id, old := range a.before {
+		isFree := a.free.contains(id)
 		switch {
-		case wasFree && !isFree:
+		case old.free && !isFree:
 			removed = append(removed, id)
-		case !wasFree && isFree:
+		case !old.free && isFree:
 			added = append(added, id)
 		}
 	}
-	if len(dirty) == 0 && len(removed) == 0 && len(added) == 0 && a.pageCount == a.staged.pageCount {
+	if len(a.pending) == 0 && len(removed) == 0 && len(added) == 0 && a.pageCount == a.staged.pageCount {
 		clear(a.pending)
 		clear(a.before)
 		return emptyCommitResult, nil
@@ -494,7 +487,7 @@ func (a *Arena) CommitAsync() (<-chan error, error) {
 		pageCount: a.pageCount,
 		removed:   removed,
 		added:     added,
-		dirty:     dirty,
+		dirty:     a.pending,
 		done:      make(chan error, 1),
 	}
 	a.stageCommit(req)
@@ -509,47 +502,23 @@ var emptyCommitResult = func() <-chan error {
 	return done
 }()
 
-func (a *Arena) pruneStagedPages() {
-	durable := a.durableLSN.Load()
-	if a.staged.lsn.Load() == durable {
-		clear(a.stagedPages)
-		return
-	}
-	for id, page := range a.stagedPages {
-		if page.lsn <= durable {
-			delete(a.stagedPages, id)
-		}
-	}
-}
-
 func (a *Arena) stageCommit(req *flushRequest) {
-	for _, id := range req.removed {
-		delete(a.staged.free, id)
-	}
-	for _, id := range req.added {
-		a.staged.free[id] = struct{}{}
-		delete(a.stagedPages, id)
-	}
-	if req.pageCount < a.staged.pageCount {
-		for id := range a.stagedPages {
-			if uint64(id) >= req.pageCount {
-				delete(a.stagedPages, id)
-			}
-		}
-	}
 	for id, data := range req.dirty {
 		if uint64(len(data)) < a.pageSize {
-			data = a.fullPage(data)
-			req.dirty[id] = data
+			req.dirty[id] = a.fullPage(data)
 		}
+	}
+	a.stagedMu.Lock()
+	for id, data := range req.dirty {
 		a.stagedPages[id] = stagedPage{
 			lsn:  req.lsn,
 			data: data,
 		}
 	}
+	a.stagedMu.Unlock()
 	a.staged.pageCount = req.pageCount
 	a.staged.lsn.Store(req.lsn)
-	clear(a.pending)
+	a.pending = make(map[PageID][]byte)
 	clear(a.before)
 }
 
@@ -608,8 +577,9 @@ func (a *Arena) beginClose() {
 	a.before = nil
 	a.generations = nil
 	a.free = nil
-	a.staged.free = nil
+	a.stagedMu.Lock()
 	a.stagedPages = nil
+	a.stagedMu.Unlock()
 	close(a.flushStop)
 }
 

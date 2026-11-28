@@ -332,6 +332,7 @@ func (a *Arena) removeCheckpointWAL() error {
 	a.wal.end = 0
 	a.wal.frames = nil
 	clear(a.wal.versions)
+	clear(a.wal.freeHistory)
 	a.wal.mu.Unlock()
 	return errors.Join(syncDirectory(filepath.Dir(a.path)), wal.Close())
 }

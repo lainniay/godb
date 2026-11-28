@@ -116,7 +116,7 @@ func (s *bufferShard) putOwned(key cacheKey, data []byte) {
 	s.pushFront(entry)
 }
 
-func (p *bufferPool) promoteToBase(id PageID, flushedLSN uint64, obsoleteLSNs []uint64) {
+func (p *bufferPool) promoteToBase(id PageID, versions []pageVersion) {
 	if len(p.shards) == 0 {
 		return
 	}
@@ -127,17 +127,15 @@ func (p *bufferPool) promoteToBase(id PageID, flushedLSN uint64, obsoleteLSNs []
 		id: id,
 	}
 	shard.invalidate(base)
-	for _, lsn := range obsoleteLSNs {
-		if lsn != flushedLSN {
-			shard.invalidate(cacheKey{
-				id:  id,
-				lsn: lsn,
-			})
-		}
+	for _, version := range versions[:len(versions)-1] {
+		shard.invalidate(cacheKey{
+			id:  id,
+			lsn: version.lsn,
+		})
 	}
 	flushed := cacheKey{
 		id:  id,
-		lsn: flushedLSN,
+		lsn: versions[len(versions)-1].lsn,
 	}
 	if entry := shard.entries[flushed]; entry != nil {
 		delete(shard.entries, flushed)
@@ -146,7 +144,7 @@ func (p *bufferPool) promoteToBase(id PageID, flushedLSN uint64, obsoleteLSNs []
 	}
 }
 
-func (p *bufferPool) invalidateVersions(id PageID, lsns []uint64) {
+func (p *bufferPool) invalidateVersions(id PageID, versions []pageVersion) {
 	if len(p.shards) == 0 {
 		return
 	}
@@ -156,10 +154,10 @@ func (p *bufferPool) invalidateVersions(id PageID, lsns []uint64) {
 	shard.invalidate(cacheKey{
 		id: id,
 	})
-	for _, lsn := range lsns {
+	for _, version := range versions {
 		shard.invalidate(cacheKey{
 			id:  id,
-			lsn: lsn,
+			lsn: version.lsn,
 		})
 	}
 }

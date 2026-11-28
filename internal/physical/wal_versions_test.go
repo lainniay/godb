@@ -28,23 +28,41 @@ func TestCompactWALVersionsPreservesNewerViews(t *testing.T) {
 		end: 260,
 		frames: []walFrameMeta{
 			{
-				lsn:         11,
-				pageCount:   4,
-				endOffset:   140,
-				removedFree: []PageID{2},
-				addedFree:   []PageID{1},
+				lsn:       11,
+				pageCount: 4,
+				endOffset: 140,
 			},
 			{
 				lsn:       targetLSN,
 				pageCount: 3,
 				endOffset: 180,
-				addedFree: []PageID{0},
 			},
 			{
-				lsn:         13,
-				pageCount:   4,
-				endOffset:   260,
-				removedFree: []PageID{1},
+				lsn:       13,
+				pageCount: 4,
+				endOffset: 260,
+			},
+		},
+		freeHistory: map[PageID][]freeVersion{
+			0: {
+				{
+					lsn:  targetLSN,
+					free: true,
+				},
+			},
+			1: {
+				{
+					lsn:  11,
+					free: true,
+				},
+				{
+					lsn: 13,
+				},
+			},
+			2: {
+				{
+					lsn: 11,
+				},
 			},
 		},
 		versions: map[PageID][]pageVersion{

@@ -409,3 +409,44 @@ func checkSnapshotPair(a *Arena, first, second PageID) error {
 	}
 	return nil
 }
+
+func TestSnapshotFreeHistoryAcrossRepeatedPageReuse(t *testing.T) {
+	a, _ := checkpointArena(t, Options{
+		DisableAutoCheckpoint: true,
+	})
+	page := allocPage(t, a)
+	allocPage(t, a)
+	id := page.ID()
+	var snapshots []*Snapshot
+	for n := range 4 {
+		if n > 0 {
+			page = allocPage(t, a)
+			if page.ID() != id {
+				t.Fatalf("reused page %d, want %d", page.ID(), id)
+			}
+		}
+		commitSnapshotPage(t, a, page, fmt.Sprintf("%04d", n))
+		snapshots = append(snapshots, openSnapshot(t, a, uint64(2*n+1)))
+		if err := page.Free(); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		snapshots = append(snapshots, openSnapshot(t, a, uint64(2*n+2)))
+	}
+	for i, oldest := range snapshots {
+		if err := a.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		for j, snapshot := range snapshots[i:] {
+			n := i + j
+			if n%2 == 0 {
+				readSnapshotPage(t, snapshot, id, fmt.Sprintf("%04d", n/2))
+			} else if _, err := snapshot.Page(id); !errors.Is(err, dberr.ErrInvalidPage) {
+				t.Fatalf("LSN %d lost free state at checkpoint %d: %v", snapshot.LSN(), oldest.LSN(), err)
+			}
+		}
+		closeSnapshot(t, oldest)
+	}
+}

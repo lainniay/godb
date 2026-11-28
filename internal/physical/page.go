@@ -37,8 +37,13 @@ func (p Page) Read() ([]byte, error) {
 	if pending, ok := a.pending[p.id]; ok {
 		return a.fullPage(pending), nil
 	}
-	if staged, ok := a.stagedPages[p.id]; ok && staged.lsn > a.durableLSN.Load() {
-		return bytes.Clone(staged.data), nil
+	if a.staged.lsn.Load() != a.durableLSN.Load() {
+		a.stagedMu.RLock()
+		staged, ok := a.stagedPages[p.id]
+		a.stagedMu.RUnlock()
+		if ok {
+			return bytes.Clone(staged.data), nil
+		}
 	}
 	a.wal.mu.RLock()
 	defer a.wal.mu.RUnlock()
@@ -97,7 +102,7 @@ func (p Page) Free() error {
 	a.remember(p.id)
 	a.free[p.id] = struct{}{}
 	delete(a.generations, p.id)
-	a.pending[p.id] = nil
+	delete(a.pending, p.id)
 	for a.pageCount > 0 {
 		tail := PageID(a.pageCount - 1)
 		if !a.free.contains(tail) {

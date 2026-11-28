@@ -11,12 +11,15 @@ type pageVersion struct {
 	offset int64
 }
 
+type freeVersion struct {
+	lsn  uint64
+	free bool
+}
+
 type walFrameMeta struct {
-	lsn         uint64
-	pageCount   uint64
-	endOffset   int64
-	removedFree []PageID
-	addedFree   []PageID
+	lsn       uint64
+	pageCount uint64
+	endOffset int64
 }
 
 func versionBoundary(versions []pageVersion, lsn uint64) int {
@@ -36,16 +39,21 @@ func (w *walStore) lookupVersionLocked(id PageID, lsn uint64) (uint64, int64) {
 }
 
 func (w *walStore) isFreeAtLocked(id PageID, readLSN uint64) bool {
-	free := w.committed.free.contains(id)
-	for _, frame := range slices.Backward(w.frames[readLSN-w.base.lsn:]) {
-		switch {
-		case slices.Contains(frame.addedFree, id):
-			free = false
-		case slices.Contains(frame.removedFree, id):
-			free = true
-		}
+	if readLSN == w.committed.lsn {
+		return w.committed.free.contains(id)
 	}
-	return free
+	history := w.freeHistory[id]
+	cut := freeVersionBoundary(history, readLSN)
+	if cut == 0 {
+		return w.base.free.contains(id)
+	}
+	return history[cut-1].free
+}
+
+func freeVersionBoundary(history []freeVersion, lsn uint64) int {
+	return sort.Search(len(history), func(i int) bool {
+		return history[i].lsn > lsn
+	})
 }
 
 func (w *walStore) checkpointStateLocked(target uint64) walState {
@@ -56,12 +64,14 @@ func (w *walStore) checkpointStateLocked(target uint64) walState {
 		free = maps.Clone(w.committed.free)
 	} else {
 		free = maps.Clone(w.base.free)
-		for _, frame := range frames {
-			for _, id := range frame.removedFree {
-				delete(free, id)
-			}
-			for _, id := range frame.addedFree {
-				free[id] = struct{}{}
+		for id, history := range w.freeHistory {
+			cut := freeVersionBoundary(history, target)
+			if cut > 0 {
+				if history[cut-1].free {
+					free[id] = struct{}{}
+				} else {
+					delete(free, id)
+				}
 			}
 		}
 	}
@@ -87,36 +97,19 @@ func (w *walStore) checkpointStateLocked(target uint64) walState {
 
 func (w *walStore) compactLocked(state walState, baseEnd int64, pool *bufferPool) {
 	trimmed := state.lsn - w.base.lsn
-	for _, frame := range w.frames[:trimmed] {
-		for _, id := range frame.addedFree {
-			if state.free.contains(id) {
-				pool.invalidateVersions(id, nil)
-			}
-		}
-	}
 	if state.pageCount < w.base.pageCount {
 		pool.invalidateBaseFrom(PageID(state.pageCount))
 	}
-	var obsolete []uint64
 	for id, history := range w.versions {
 		cut := versionBoundary(history, state.lsn)
 		if cut > 0 {
-			obsolete = obsolete[:0]
-			_, flushed := state.index[id]
-			count := cut
-			if flushed {
-				count--
-			}
-			for _, version := range history[:count] {
-				obsolete = append(obsolete, version.lsn)
-			}
-			if flushed {
-				pool.promoteToBase(id, history[cut-1].lsn, obsolete)
+			if _, flushed := state.index[id]; flushed {
+				pool.promoteToBase(id, history[:cut])
 			} else {
-				pool.invalidateVersions(id, obsolete)
+				pool.invalidateVersions(id, history[:cut])
 			}
 		}
-		remaining := history[cut:]
+		remaining := retainedSuffix(history, cut)
 		if len(remaining) == 0 {
 			delete(w.versions, id)
 			continue
@@ -126,14 +119,33 @@ func (w *walStore) compactLocked(state walState, baseEnd int64, pool *bufferPool
 		}
 		w.versions[id] = remaining
 	}
-	clear(w.frames[:trimmed])
-	w.frames = w.frames[trimmed:]
+	for id, history := range w.freeHistory {
+		cut := freeVersionBoundary(history, state.lsn)
+		if cut > 0 && history[cut-1].free {
+			pool.invalidateVersions(id, nil)
+		}
+		if cut == len(history) {
+			delete(w.freeHistory, id)
+		} else {
+			w.freeHistory[id] = retainedSuffix(history, cut)
+		}
+	}
+	w.frames = retainedSuffix(w.frames, int(trimmed))
 	for i := range w.frames {
 		w.frames[i].endOffset = baseEnd + (w.frames[i].endOffset - state.end)
 	}
-	if len(w.frames) == 0 {
-		w.frames = nil
-	}
 	w.end = baseEnd + (w.end - state.end)
 	w.base = state.walBase
+}
+
+func retainedSuffix[T any](items []T, cut int) []T {
+	tail := items[cut:]
+	if len(tail) == 0 {
+		return nil
+	}
+	if cut > len(tail) {
+		return slices.Clone(tail)
+	}
+	clear(items[:cut])
+	return tail
 }

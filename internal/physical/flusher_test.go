@@ -416,3 +416,79 @@ func TestGroupCommitRecoversWALBeforeClose(t *testing.T) {
 	}
 	checkCommittedPages(t, copyDatabaseFiles(t, path), "last", "next")
 }
+
+func TestStagedPageReleasedAtItsOwnDurableLSN(t *testing.T) {
+	a, _ := checkpointArena(t, Options{
+		DisableAutoCheckpoint: true,
+		GroupCommitMaxBatch:   1,
+	})
+	page := allocPage(t, a)
+	secondSync := make(chan struct{})
+	releaseSecond := sync.OnceFunc(func() {
+		close(secondSync)
+	})
+	firstSync, releaseFirst := blockFlusherSync(a, func(file *os.File) error {
+		<-secondSync
+		return file.Sync()
+	})
+	defer releaseFirst()
+	defer releaseSecond()
+	first := queueFlusherTest(t, a)
+	receiveFlusherTest(t, firstSync)
+	if err := page.Write([]byte("next")); err != nil {
+		t.Fatal(err)
+	}
+	second := queueFlusherTest(t, a)
+	releaseFirst()
+	waitFlusherCommit(t, first)
+	readPage(t, page, "next")
+	releaseSecond()
+	waitFlusherCommit(t, second)
+	a.stagedMu.RLock()
+	count := len(a.stagedPages)
+	a.stagedMu.RUnlock()
+	if count != 0 {
+		t.Fatalf("last commit retained %d staged page images", count)
+	}
+}
+
+func TestFullFlushQueueDrainsWhileWriterHoldsArenaLock(t *testing.T) {
+	a, _ := checkpointArena(t, Options{
+		DisableAutoCheckpoint: true,
+	})
+	page := allocPage(t, a)
+	entered, release := blockFlusherSync(a, (*os.File).Sync)
+	defer release()
+	done := []<-chan error{queueFlusherTest(t, a)}
+	receiveFlusherTest(t, entered)
+	for range cap(a.flushCh) {
+		if err := page.Write([]byte("fill")); err != nil {
+			t.Fatal(err)
+		}
+		done = append(done, queueFlusherTest(t, a))
+	}
+	if err := page.Write([]byte("last")); err != nil {
+		t.Fatal(err)
+	}
+	last := make(chan error, 1)
+	go func() {
+		result, err := a.CommitAsync()
+		if err == nil {
+			err = <-result
+		}
+		last <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); a.mu.TryLock(); {
+		a.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("writer did not block on the full flush queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	release()
+	for _, result := range done {
+		waitFlusherCommit(t, result)
+	}
+	waitFlusherCommit(t, last)
+	readPage(t, page, "last")
+}

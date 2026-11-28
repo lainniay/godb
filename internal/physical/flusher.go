@@ -35,6 +35,9 @@ func (a *Arena) runWALFlusher() {
 		}
 		batch = a.collectFlushBatch(append(batch[:0], first))
 		err := a.flushBatch(batch)
+		if err == nil {
+			a.releaseStagedPages(batch)
+		}
 		for _, req := range batch {
 			req.done <- err
 			close(req.done)
@@ -126,9 +129,16 @@ func (a *Arena) publishFlushBatch(batch []*flushRequest, frames []appendedFrame)
 	for i, req := range batch {
 		for _, id := range req.removed {
 			delete(w.committed.free, id)
+			w.freeHistory[id] = append(w.freeHistory[id], freeVersion{
+				lsn: req.lsn,
+			})
 		}
 		for _, id := range req.added {
 			w.committed.free[id] = struct{}{}
+			w.freeHistory[id] = append(w.freeHistory[id], freeVersion{
+				lsn:  req.lsn,
+				free: true,
+			})
 		}
 		frame := frames[i]
 		for id, offset := range frame.offsets {
@@ -142,11 +152,9 @@ func (a *Arena) publishFlushBatch(batch []*flushRequest, frames []appendedFrame)
 			}, req.dirty[id])
 		}
 		w.frames = append(w.frames, walFrameMeta{
-			lsn:         req.lsn,
-			pageCount:   req.pageCount,
-			endOffset:   frame.end,
-			removedFree: req.removed,
-			addedFree:   req.added,
+			lsn:       req.lsn,
+			pageCount: req.pageCount,
+			endOffset: frame.end,
 		})
 	}
 	last := batch[len(batch)-1]
@@ -156,4 +164,16 @@ func (a *Arena) publishFlushBatch(batch []*flushRequest, frames []appendedFrame)
 	w.flushBatches++
 	w.flushedCommits += uint64(len(batch))
 	a.signalCheckpointLocked()
+}
+
+func (a *Arena) releaseStagedPages(batch []*flushRequest) {
+	a.stagedMu.Lock()
+	defer a.stagedMu.Unlock()
+	for _, req := range batch {
+		for id := range req.dirty {
+			if a.stagedPages[id].lsn == req.lsn {
+				delete(a.stagedPages, id)
+			}
+		}
+	}
 }
