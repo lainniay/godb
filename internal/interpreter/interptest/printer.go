@@ -95,7 +95,7 @@ func writeStatement(b *strings.Builder, stmt plan.Statement, prefix string, isLa
 	}
 
 	switch s := stmt.(type) {
-	case plan.TransactionControl:
+	case *plan.TransactionControl:
 		fmt.Fprintf(b, "%s%sTransactionControl(%s)\n", prefix, connector, s.Action)
 	case *plan.CreateTablePlan:
 		fmt.Fprintf(b, "%s%sCreateTable(table=%s, ifNotExists=%v, cols=[%s])\n", prefix, connector, s.Schema.Name, s.IfNotExists, formatTableColumns(s.Schema.Columns))
@@ -171,20 +171,20 @@ func writeChildren(b *strings.Builder, children []plan.QueryPlan, prefix string)
 
 func formatKeyRange(r access.KeyRange) string {
 	leftBracket := "("
-	if r.Start.Inclusive {
+	if r.Start.Inclusive() {
 		leftBracket = "["
 	}
 	rightBracket := ")"
-	if r.End.Inclusive {
+	if r.End.Inclusive() {
 		rightBracket = "]"
 	}
 	startStr := "-inf"
-	if !r.Start.Unbounded {
-		startStr = formatValueTuple(r.Start.Key)
+	if !r.Start.IsUnbounded() {
+		startStr = formatValueTuple(r.Start.Key())
 	}
 	endStr := "+inf"
-	if !r.End.Unbounded {
-		endStr = formatValueTuple(r.End.Key)
+	if !r.End.IsUnbounded() {
+		endStr = formatValueTuple(r.End.Key())
 	}
 	return fmt.Sprintf("%s%s, %s%s", leftBracket, startStr, endStr, rightBracket)
 }
@@ -200,14 +200,17 @@ func formatValueTuple(vals []datum.Value) string {
 	return "(" + strings.Join(parts, ", ") + ")"
 }
 
-func formatAggList(aggs []plan.AggExpr) string {
+func formatAggList(aggs []plan.AggregateExpr) string {
 	parts := make([]string, 0, len(aggs))
 	for _, agg := range aggs {
 		arg := "*"
-		if agg.Input() != nil {
-			arg = formatExpr(agg.Input())
+		if agg.Arg != nil {
+			arg = formatExpr(agg.Arg)
 		}
-		parts = append(parts, fmt.Sprintf("%s(%s)", agg.FuncName(), arg))
+		if agg.Distinct {
+			arg = "DISTINCT " + arg
+		}
+		parts = append(parts, fmt.Sprintf("%s(%s)", agg.Func, arg))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -238,17 +241,17 @@ func formatTableColumns(cols []access.ColumnSchema) string {
 }
 
 func formatAlterAction(action access.AlterAction) string {
-	switch action.Kind {
-	case access.AlterAddColumn:
+	switch action := action.(type) {
+	case *access.AddColumnAction:
 		if action.Column.Default != nil {
 			return fmt.Sprintf("ADD COLUMN %s:%s DEFAULT %s", action.Column.Name, action.Column.Type, formatValue(*action.Column.Default))
 		}
 		return fmt.Sprintf("ADD COLUMN %s:%s", action.Column.Name, action.Column.Type)
-	case access.AlterDropColumn:
+	case *access.DropColumnAction:
 		return fmt.Sprintf("DROP COLUMN %s", action.ColumnName)
-	case access.AlterRenameTable:
+	case *access.RenameTableAction:
 		return fmt.Sprintf("RENAME TABLE TO %s", action.NewName)
-	case access.AlterRenameColumn:
+	case *access.RenameColumnAction:
 		return fmt.Sprintf("RENAME COLUMN %s TO %s", action.ColumnName, action.NewName)
 	default:
 		return "UNKNOWN"

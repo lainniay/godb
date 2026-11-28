@@ -98,7 +98,7 @@ type AggregatePlan struct {
 	baseQueryPlan
 	Input      QueryPlan
 	GroupBy    []ScalarExpr
-	Aggregates []AggExpr
+	Aggregates []AggregateExpr
 	Output     OutputSchema
 }
 
