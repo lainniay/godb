@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/lainniay/godb/internal/datum"
 )
@@ -32,11 +33,44 @@ func (k RowKey) Clone() RowKey {
 	return cp
 }
 
-// KeyBound 表示索引逻辑键区间的单侧边界，基于逻辑数据类型比较而非字节序
+// KeyBound 表示索引逻辑键区间的单侧边界，零值表示无界
 type KeyBound struct {
-	Key       []datum.Value
-	Inclusive bool
-	Unbounded bool
+	key       []datum.Value
+	inclusive bool
+	bounded   bool
+}
+
+func Unbounded() KeyBound {
+	var bound KeyBound
+	return bound
+}
+
+func InclusiveBound(key ...datum.Value) KeyBound {
+	return KeyBound{
+		key:       slices.Clone(key),
+		inclusive: true,
+		bounded:   true,
+	}
+}
+
+func ExclusiveBound(key ...datum.Value) KeyBound {
+	return KeyBound{
+		key:     slices.Clone(key),
+		bounded: true,
+	}
+}
+
+// Key 返回边界逻辑键的独立副本
+func (b KeyBound) Key() []datum.Value {
+	return slices.Clone(b.key)
+}
+
+func (b KeyBound) Inclusive() bool {
+	return b.inclusive
+}
+
+func (b KeyBound) IsUnbounded() bool {
+	return !b.bounded
 }
 
 // KeyRange 表示索引扫描的逻辑键区间，单点等值查找统一使用 PointRange 构造 [k, k]
@@ -46,28 +80,17 @@ type KeyRange struct {
 }
 
 func PointRange(key ...datum.Value) KeyRange {
-	cp := make([]datum.Value, len(key))
-	copy(cp, key)
+	bound := InclusiveBound(key...)
 	return KeyRange{
-		Start: KeyBound{
-			Key:       cp,
-			Inclusive: true,
-		},
-		End: KeyBound{
-			Key:       cp,
-			Inclusive: true,
-		},
+		Start: bound,
+		End:   bound,
 	}
 }
 
 func UnboundedRange() KeyRange {
 	return KeyRange{
-		Start: KeyBound{
-			Unbounded: true,
-		},
-		End: KeyBound{
-			Unbounded: true,
-		},
+		Start: Unbounded(),
+		End:   Unbounded(),
 	}
 }
 
@@ -109,20 +132,36 @@ type TableSchema struct {
 	Indexes []IndexSchema
 }
 
-// AlterKind 标识 ALTER TABLE 的变更类型
-type AlterKind uint8
+// AlterAction 描述一次表结构变更，空动作（含具体类型的 nil 指针）返回 ErrUnsupportedOp
+type AlterAction interface {
+	alterAction()
+}
 
-const (
-	AlterAddColumn AlterKind = iota + 1
-	AlterDropColumn
-	AlterRenameTable
-	AlterRenameColumn
-)
+type AddColumnAction struct {
+	Column ColumnSchema
+}
 
-// AlterAction 描述单次表结构变更操作
-type AlterAction struct {
-	Kind       AlterKind
-	Column     *ColumnSchema
+type DropColumnAction struct {
+	ColumnName string
+}
+
+type RenameTableAction struct {
+	NewName string
+}
+
+type RenameColumnAction struct {
 	ColumnName string
 	NewName    string
+}
+
+func (*AddColumnAction) alterAction() {
+}
+
+func (*DropColumnAction) alterAction() {
+}
+
+func (*RenameTableAction) alterAction() {
+}
+
+func (*RenameColumnAction) alterAction() {
 }

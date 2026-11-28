@@ -157,18 +157,3 @@ func (e *UnaryExpr) ResultType() datum.DataType {
 func (e *BinaryExpr) ResultType() datum.DataType {
 	return e.Type
 }
-
-func (*AggregateExpr) aggExprNode() {
-}
-
-func (e *AggregateExpr) FuncName() string {
-	return e.Func.String()
-}
-
-func (e *AggregateExpr) Input() ScalarExpr {
-	return e.Arg
-}
-
-func (e *AggregateExpr) ResultType() datum.DataType {
-	return e.Type
-}

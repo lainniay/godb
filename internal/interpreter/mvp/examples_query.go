@@ -518,12 +518,12 @@ func buildSelectGroupByHaving(catalog access.CatalogView) (plan.Statement, error
 				Type:     ageType,
 			},
 		},
-		Aggregates: []plan.AggExpr{
-			&plan.AggregateExpr{
+		Aggregates: []plan.AggregateExpr{
+			{
 				Func: plan.AggCount,
 				Type: datum.TypeInt,
 			},
-			&plan.AggregateExpr{
+			{
 				Func: plan.AggAvg,
 				Arg: &plan.ColumnRefExpr{
 					ColIndex: scoreIdx,
@@ -531,7 +531,7 @@ func buildSelectGroupByHaving(catalog access.CatalogView) (plan.Statement, error
 				},
 				Type: datum.TypeFloat,
 			},
-			&plan.AggregateExpr{
+			{
 				Func: plan.AggMax,
 				Arg: &plan.ColumnRefExpr{
 					ColIndex: scoreIdx,
@@ -600,18 +600,8 @@ func buildSelectIndexScanAge(catalog access.CatalogView) (plan.Statement, error)
 		SchemaVersion: tbl.Version,
 		IndexID:       idx.ID,
 		Range: access.KeyRange{
-			Start: access.KeyBound{
-				Key: []datum.Value{
-					datum.IntValue(18),
-				},
-				Inclusive: true,
-			},
-			End: access.KeyBound{
-				Key: []datum.Value{
-					datum.IntValue(25),
-				},
-				Inclusive: true,
-			},
+			Start: access.InclusiveBound(datum.IntValue(18)),
+			End:   access.InclusiveBound(datum.IntValue(25)),
 		},
 		Output: tableOutputSchema(tbl),
 	}
@@ -880,12 +870,12 @@ func buildSelectAggAll(catalog access.CatalogView) (plan.Statement, error) {
 				Type:     ageType,
 			},
 		},
-		Aggregates: []plan.AggExpr{
-			&plan.AggregateExpr{
+		Aggregates: []plan.AggregateExpr{
+			{
 				Func: plan.AggCount,
 				Type: datum.TypeInt,
 			},
-			&plan.AggregateExpr{
+			{
 				Func: plan.AggSum,
 				Arg: &plan.ColumnRefExpr{
 					ColIndex: scoreIdx,
@@ -893,7 +883,7 @@ func buildSelectAggAll(catalog access.CatalogView) (plan.Statement, error) {
 				},
 				Type: scoreType,
 			},
-			&plan.AggregateExpr{
+			{
 				Func: plan.AggAvg,
 				Arg: &plan.ColumnRefExpr{
 					ColIndex: scoreIdx,
@@ -901,7 +891,7 @@ func buildSelectAggAll(catalog access.CatalogView) (plan.Statement, error) {
 				},
 				Type: datum.TypeFloat,
 			},
-			&plan.AggregateExpr{
+			{
 				Func: plan.AggMin,
 				Arg: &plan.ColumnRefExpr{
 					ColIndex: scoreIdx,
@@ -909,7 +899,7 @@ func buildSelectAggAll(catalog access.CatalogView) (plan.Statement, error) {
 				},
 				Type: scoreType,
 			},
-			&plan.AggregateExpr{
+			{
 				Func: plan.AggMax,
 				Arg: &plan.ColumnRefExpr{
 					ColIndex: scoreIdx,

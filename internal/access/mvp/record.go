@@ -202,7 +202,7 @@ func decodeRowKey(key access.RowKey) (uint64, error) {
 }
 
 func normalizeValue(val datum.Value) datum.Value {
-	if val.IsNil || val.Type == datum.TypeNull {
+	if val.IsNull() {
 		return datum.NullValue()
 	}
 	return val
@@ -222,7 +222,7 @@ func validateRow(tbl *tableData, skipRowID uint64, row datum.Row) error {
 	}
 	for i, col := range tbl.schema.Columns {
 		val := row[i]
-		isNull := val.IsNil || val.Type == datum.TypeNull
+		isNull := val.IsNull()
 		if (col.NotNull || col.PrimaryKey) && isNull {
 			return dberr.ErrNotNullViolation
 		}
@@ -244,7 +244,7 @@ func validateRow(tbl *tableData, skipRowID uint64, row datum.Row) error {
 }
 
 func valuesEqual(a, b datum.Value) bool {
-	if a.IsNil || b.IsNil || a.Type == datum.TypeNull || b.Type == datum.TypeNull {
+	if a.IsNull() || b.IsNull() {
 		return false
 	}
 	if a.Type != b.Type {

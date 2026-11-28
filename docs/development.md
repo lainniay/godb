@@ -74,7 +74,7 @@ err = txnMgr.Commit(txn) // 或 txnMgr.Rollback(txn)
 | 类别 | 约定内容 |
 | :--- | :--- |
 | **词法与注释** | 支持行注释 `-- ...`、块注释 `/* ... */`（字符串字面量内不误剥离）及可选尾部 `;` |
-| **事务控制** | `BEGIN` / `COMMIT` / `ROLLBACK` 产出值类型 `plan.TransactionControl{Action: ...}`，编译时允许 `catalog` 为 `nil` |
+| **事务控制** | `BEGIN` / `COMMIT` / `ROLLBACK` 产出 `*plan.TransactionControl`，由 `Action` 指定事务指令，编译时允许 `catalog` 为 `nil` |
 | **表与列绑定** | 通过只读 `access.CatalogView` 将表名解析为稳定的 `TableID` 与 `SchemaVersion`，将列引用绑定为准确的输入列下标 `ColumnRefExpr.ColIndex`；非 `IF EXISTS` 且对象不存在时返回 `dberr.ErrTableNotFound` / `dberr.ErrColumnNotFound` |
 | **DDL 与 `IF EXISTS`** | `CreateTablePlan` 完整填充 `access.TableSchema`（含 `PrimaryKey`、`NotNull`、`Unique`、`Default`）；`DROP TABLE IF EXISTS` 表不存在时返回 `TableID: 0`；`DROP INDEX IF EXISTS` 表或索引不存在时返回 `IndexID: 0` |
 | **`INSERT` 部分列补齐** | `INSERT INTO t (c1, c2) VALUES (...)` 按目标表完整列顺序补齐缺省值或 `datum.NullValue()`，使 `ValuesPlan` 行宽等于表列数 |
@@ -124,7 +124,7 @@ go test -v ./internal/interpreter/...
 | `TxnCommitted` / `TxnRolledBack` | 返回 `dberr.ErrTxnClosed` | 拒绝并返回 `dberr.ErrTxnClosed` | 返回 `dberr.ErrTxnClosed` | 返回 `dberr.ErrTxnClosed` | 无操作 |
 
 * `TxnContext.CatalogView()` 在 `TxnActive` 期间必须反映本事务内尚未提交的 DDL 变更（Read-Your-Own-Writes）。
-* `Executor.Execute(txn, stmt)` 需支持 `plan.TransactionControl`：收到 `TxnRollback`（即使处于 `TxnAborted`）时调用 `txnMgr.Rollback(txn)`；收到 `TxnCommit` 时调用 `txnMgr.Commit(txn)`。
+* `Executor.Execute(txn, stmt)` 需支持 `*plan.TransactionControl`：收到 `TxnRollback`（即使处于 `TxnAborted`）时调用 `txnMgr.Rollback(txn)`；收到 `TxnCommit` 时调用 `txnMgr.Commit(txn)`。
 
 ### 3. 算子、求值与数据流语义
 

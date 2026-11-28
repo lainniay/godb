@@ -39,10 +39,9 @@ const (
 	TriUnknown
 )
 
-// Value 表示可为空（NULL）的逻辑标量值
+// Value 表示逻辑标量值，零值表示 SQL NULL
 type Value struct {
 	Type  DataType
-	IsNil bool
 	Int   int64
 	Float float64
 	Text  string
@@ -50,10 +49,8 @@ type Value struct {
 }
 
 func NullValue() Value {
-	return Value{
-		Type:  TypeNull,
-		IsNil: true,
-	}
+	var v Value
+	return v
 }
 
 func IntValue(v int64) Value {
@@ -84,8 +81,12 @@ func BoolValue(v bool) Value {
 	}
 }
 
+func (v Value) IsNull() bool {
+	return v.Type == TypeNull
+}
+
 func (v Value) AsTriBool() (TriBool, error) {
-	if v.IsNil || v.Type == TypeNull {
+	if v.IsNull() {
 		return TriUnknown, nil
 	}
 	if v.Type != TypeBool {

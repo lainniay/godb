@@ -419,7 +419,7 @@ func testTransactionAbortAndRollback(t *testing.T, newTxnMgr TxnManagerFactory, 
 	if _, err := exec.Execute(txn, rollbackStmt); err != nil {
 		t.Fatalf("Execute ROLLBACK failed: %v", err)
 	}
-	if _, ok := rollbackStmt.(plan.TransactionControl); !ok {
+	if _, ok := rollbackStmt.(*plan.TransactionControl); !ok {
 		t.Fatalf("expected TransactionControl")
 	}
 	if txn.State() != execution.TxnRolledBack {

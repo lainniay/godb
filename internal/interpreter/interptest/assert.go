@@ -89,7 +89,7 @@ func assertColRef(t *testing.T, sql string, expr plan.ScalarExpr, idx int, typ d
 func assertLiteralInt(t *testing.T, sql string, expr plan.ScalarExpr, want int64) {
 	t.Helper()
 	l, ok := expr.(*plan.LiteralExpr)
-	if !ok || l.Value.IsNil || l.Value.Type != datum.TypeInt || l.Value.Int != want {
+	if !ok || l.Value.Type != datum.TypeInt || l.Value.Int != want {
 		t.Fatalf("[%s] expected LiteralExpr(INT %d), got %s", sql, want, formatExpr(expr))
 	}
 }
@@ -97,7 +97,7 @@ func assertLiteralInt(t *testing.T, sql string, expr plan.ScalarExpr, want int64
 func assertLiteralText(t *testing.T, sql string, expr plan.ScalarExpr, want string) {
 	t.Helper()
 	l, ok := expr.(*plan.LiteralExpr)
-	if !ok || l.Value.IsNil || l.Value.Type != datum.TypeText || l.Value.Text != want {
+	if !ok || l.Value.Type != datum.TypeText || l.Value.Text != want {
 		t.Fatalf("[%s] expected LiteralExpr(TEXT %q), got %s", sql, want, formatExpr(expr))
 	}
 }
@@ -105,7 +105,7 @@ func assertLiteralText(t *testing.T, sql string, expr plan.ScalarExpr, want stri
 func assertLiteralNull(t *testing.T, sql string, expr plan.ScalarExpr) {
 	t.Helper()
 	l, ok := expr.(*plan.LiteralExpr)
-	if !ok || (!l.Value.IsNil && l.Value.Type != datum.TypeNull) {
+	if !ok || !l.Value.IsNull() {
 		t.Fatalf("[%s] expected LiteralExpr(NULL), got %s", sql, formatExpr(expr))
 	}
 }
@@ -129,7 +129,7 @@ func formatExpr(expr plan.ScalarExpr) string {
 }
 
 func formatValue(val datum.Value) string {
-	if val.IsNil || val.Type == datum.TypeNull {
+	if val.IsNull() {
 		return "NULL"
 	}
 	switch val.Type {

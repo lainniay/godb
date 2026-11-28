@@ -93,7 +93,7 @@ func assertTableExists(t *testing.T, txnMgr execution.TxnManager, name string, w
 func formatTestRow(row datum.Row) string {
 	parts := make([]string, len(row))
 	for i, v := range row {
-		if v.IsNil || v.Type == datum.TypeNull {
+		if v.IsNull() {
 			parts[i] = "NULL"
 			continue
 		}
@@ -132,7 +132,7 @@ func assertRowsMatchUnordered(t *testing.T, got []datum.Row, want []datum.Row) {
 
 func assertFloatClose(t *testing.T, got datum.Value, want float64) {
 	t.Helper()
-	if got.IsNil || got.Type != datum.TypeFloat || math.Abs(got.Float-want) > 1e-9 {
+	if got.Type != datum.TypeFloat || math.Abs(got.Float-want) > 1e-9 {
 		t.Fatalf("expected float %v, got %+v", want, got)
 	}
 }

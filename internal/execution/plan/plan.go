@@ -42,7 +42,7 @@ type TransactionControl struct {
 	Action TxnControlAction
 }
 
-func (TransactionControl) statementNode() {
+func (*TransactionControl) statementNode() {
 }
 
 // Plan 表示在活动 TxnContext 中执行的静态、不可变声明式执行计划
@@ -76,14 +76,6 @@ type DDLPlan interface {
 // ScalarExpr 表示逐行求值的静态标量表达式节点，运行时由 Execution Layer 按 SQL 三值逻辑求值
 type ScalarExpr interface {
 	scalarExprNode()
-	ResultType() datum.DataType
-}
-
-// AggExpr 表示面向分组集合的静态聚合表达式节点，独立于逐行标量表达式
-type AggExpr interface {
-	aggExprNode()
-	FuncName() string
-	Input() ScalarExpr
 	ResultType() datum.DataType
 }
 

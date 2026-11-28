@@ -196,25 +196,27 @@ func (s *Store) AlterTable(txn access.Txn, tableID access.TableID, action access
 		return nil, dberr.ErrTableNotFound
 	}
 
-	switch action.Kind {
-	case access.AlterAddColumn:
-		if err := alterAddColumn(mt.state, tbl, action.Column); err != nil {
-			return nil, err
+	err = dberr.ErrUnsupportedOp
+	switch action := action.(type) {
+	case *access.AddColumnAction:
+		if action != nil {
+			err = alterAddColumn(mt.state, tbl, action.Column)
 		}
-	case access.AlterDropColumn:
-		if err := alterDropColumn(tbl, action.ColumnName); err != nil {
-			return nil, err
+	case *access.DropColumnAction:
+		if action != nil {
+			err = alterDropColumn(tbl, action.ColumnName)
 		}
-	case access.AlterRenameTable:
-		if err := alterRenameTable(mt.state, tbl, action.NewName); err != nil {
-			return nil, err
+	case *access.RenameTableAction:
+		if action != nil {
+			err = alterRenameTable(mt.state, tbl, action.NewName)
 		}
-	case access.AlterRenameColumn:
-		if err := alterRenameColumn(tbl, action.ColumnName, action.NewName); err != nil {
-			return nil, err
+	case *access.RenameColumnAction:
+		if action != nil {
+			err = alterRenameColumn(tbl, action.ColumnName, action.NewName)
 		}
-	default:
-		return nil, dberr.ErrUnsupportedOp
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	tbl.schema.Version++
@@ -226,7 +228,7 @@ func validateColumnDefault(col access.ColumnSchema) error {
 		return nil
 	}
 	val := *col.Default
-	isNull := val.IsNil || val.Type == datum.TypeNull
+	isNull := val.IsNull()
 	if isNull {
 		if col.NotNull {
 			return dberr.ErrNotNullViolation
@@ -239,8 +241,8 @@ func validateColumnDefault(col access.ColumnSchema) error {
 	return nil
 }
 
-func alterAddColumn(st *dbState, tbl *tableData, col *access.ColumnSchema) error {
-	if col == nil || col.Name == "" {
+func alterAddColumn(st *dbState, tbl *tableData, col access.ColumnSchema) error {
+	if col.Name == "" {
 		return dberr.ErrSchemaMismatch
 	}
 	if col.Type == datum.TypeNull {
@@ -252,7 +254,7 @@ func alterAddColumn(st *dbState, tbl *tableData, col *access.ColumnSchema) error
 		}
 	}
 
-	cp := cloneColumnSchema(*col)
+	cp := cloneColumnSchema(col)
 	if cp.PrimaryKey {
 		cp.NotNull = true
 		cp.Unique = true
@@ -265,7 +267,7 @@ func alterAddColumn(st *dbState, tbl *tableData, col *access.ColumnSchema) error
 	if cp.Default != nil {
 		fill = normalizeValue(*cp.Default)
 	}
-	isNull := fill.IsNil || fill.Type == datum.TypeNull
+	isNull := fill.IsNull()
 	if cp.NotNull && isNull && len(tbl.rows) > 0 {
 		return dberr.ErrNotNullViolation
 	}

@@ -233,7 +233,7 @@ func testTxnControl(t *testing.T, interp interpreter.Interpreter) {
 		if err != nil {
 			t.Fatalf("Compile(%q) failed: %v", tc.sql, err)
 		}
-		ctrl, ok := stmt.(plan.TransactionControl)
+		ctrl, ok := stmt.(*plan.TransactionControl)
 		if !ok {
 			t.Fatalf("[%s] expected TransactionControl(%s), got %T", tc.sql, tc.action, stmt)
 		}
@@ -296,39 +296,49 @@ func testDDL(t *testing.T, interp interpreter.Interpreter) {
 		t.Fatalf("[%s] unexpected UNIQUE/BOOL/DEFAULT column metadata: %+v", sql, createUsers.Schema.Columns)
 	}
 
+	compileAlter := func(sql string) access.AlterAction {
+		t.Helper()
+		stmt := mustCompile(t, interp, sql, env.catalog)
+		alter, ok := stmt.(*plan.AlterTablePlan)
+		if !ok || alter.TableID != env.students.ID {
+			t.Fatalf("[%s] expected AlterTablePlan for table %d, got %#v", sql, env.students.ID, stmt)
+		}
+		return alter.Action
+	}
+
 	sql = "ALTER TABLE students ADD COLUMN grade TEXT"
-	stmt = mustCompile(t, interp, sql, env.catalog)
-	alterAdd, ok := stmt.(*plan.AlterTablePlan)
-	if !ok || alterAdd.TableID != env.students.ID || alterAdd.Action.Kind != access.AlterAddColumn || alterAdd.Action.Column == nil || alterAdd.Action.Column.Name != "grade" || alterAdd.Action.Column.Type != datum.TypeText {
-		t.Fatalf("[%s] unexpected AlterAddColumn plan: %#v", sql, stmt)
+	action := compileAlter(sql)
+	alterAdd, ok := action.(*access.AddColumnAction)
+	if !ok || alterAdd == nil || alterAdd.Column.Name != "grade" || alterAdd.Column.Type != datum.TypeText {
+		t.Fatalf("[%s] unexpected AlterAddColumn action: %#v", sql, action)
 	}
 
 	sql = "ALTER TABLE students ADD COLUMN active BOOL NOT NULL DEFAULT TRUE"
-	stmt = mustCompile(t, interp, sql, env.catalog)
-	alterAddBool, ok := stmt.(*plan.AlterTablePlan)
-	if !ok || alterAddBool.TableID != env.students.ID || alterAddBool.Action.Kind != access.AlterAddColumn || alterAddBool.Action.Column == nil || alterAddBool.Action.Column.Type != datum.TypeBool || !alterAddBool.Action.Column.NotNull || alterAddBool.Action.Column.Default == nil || !alterAddBool.Action.Column.Default.Bool {
-		t.Fatalf("[%s] unexpected AlterAddColumn BOOL DEFAULT plan: %#v", sql, stmt)
+	action = compileAlter(sql)
+	alterAddBool, ok := action.(*access.AddColumnAction)
+	if !ok || alterAddBool == nil || alterAddBool.Column.Type != datum.TypeBool || !alterAddBool.Column.NotNull || alterAddBool.Column.Default == nil || !alterAddBool.Column.Default.Bool {
+		t.Fatalf("[%s] unexpected AlterAddColumn BOOL DEFAULT action: %#v", sql, action)
 	}
 
 	sql = "ALTER TABLE students RENAME COLUMN grade TO level"
-	stmt = mustCompile(t, interp, sql, env.catalog)
-	alterRenameCol, ok := stmt.(*plan.AlterTablePlan)
-	if !ok || alterRenameCol.TableID != env.students.ID || alterRenameCol.Action.Kind != access.AlterRenameColumn || alterRenameCol.Action.ColumnName != "grade" || alterRenameCol.Action.NewName != "level" {
-		t.Fatalf("[%s] unexpected AlterRenameColumn plan: %#v", sql, stmt)
+	action = compileAlter(sql)
+	alterRenameCol, ok := action.(*access.RenameColumnAction)
+	if !ok || alterRenameCol == nil || alterRenameCol.ColumnName != "grade" || alterRenameCol.NewName != "level" {
+		t.Fatalf("[%s] unexpected AlterRenameColumn action: %#v", sql, action)
 	}
 
 	sql = "ALTER TABLE students DROP COLUMN level"
-	stmt = mustCompile(t, interp, sql, env.catalog)
-	alterDropCol, ok := stmt.(*plan.AlterTablePlan)
-	if !ok || alterDropCol.TableID != env.students.ID || alterDropCol.Action.Kind != access.AlterDropColumn || alterDropCol.Action.ColumnName != "level" {
-		t.Fatalf("[%s] unexpected AlterDropColumn plan: %#v", sql, stmt)
+	action = compileAlter(sql)
+	alterDropCol, ok := action.(*access.DropColumnAction)
+	if !ok || alterDropCol == nil || alterDropCol.ColumnName != "level" {
+		t.Fatalf("[%s] unexpected AlterDropColumn action: %#v", sql, action)
 	}
 
 	sql = "ALTER TABLE students RENAME TO pupils"
-	stmt = mustCompile(t, interp, sql, env.catalog)
-	alterRenameTbl, ok := stmt.(*plan.AlterTablePlan)
-	if !ok || alterRenameTbl.TableID != env.students.ID || alterRenameTbl.Action.Kind != access.AlterRenameTable || alterRenameTbl.Action.NewName != "pupils" {
-		t.Fatalf("[%s] unexpected AlterRenameTable plan: %#v", sql, stmt)
+	action = compileAlter(sql)
+	alterRenameTbl, ok := action.(*access.RenameTableAction)
+	if !ok || alterRenameTbl == nil || alterRenameTbl.NewName != "pupils" {
+		t.Fatalf("[%s] unexpected AlterRenameTable action: %#v", sql, action)
 	}
 
 	sql = "DROP TABLE students"
@@ -599,8 +609,13 @@ func testExtendedQueries(t *testing.T, interp interpreter.Interpreter) {
 	if !ok || len(aggAll.GroupBy) != 1 || len(aggAll.Aggregates) != 5 || len(aggAll.OutputSchema().Columns) != 6 {
 		t.Fatalf("[%s] unexpected AggregatePlan for all 5 aggregates: %#v", sql, stmt)
 	}
-	if aggAll.Aggregates[1].FuncName() != "SUM" || aggAll.Aggregates[3].FuncName() != "MIN" {
-		t.Fatalf("[%s] expected SUM and MIN aggregates, got %s and %s", sql, aggAll.Aggregates[1].FuncName(), aggAll.Aggregates[3].FuncName())
+	for i, want := range []plan.AggFunc{plan.AggCount, plan.AggSum, plan.AggAvg, plan.AggMin, plan.AggMax} {
+		if got := aggAll.Aggregates[i].Func; got != want {
+			t.Fatalf("[%s] aggregate %d = %s, want %s", sql, i, got, want)
+		}
+	}
+	if count := aggAll.Aggregates[0]; count.Arg != nil || count.Distinct || count.Type != datum.TypeInt {
+		t.Fatalf("[%s] unexpected COUNT(*) expression: %+v", sql, count)
 	}
 	if aggAll.OutputSchema().Columns[1].Name != "cnt" || aggAll.OutputSchema().Columns[2].Name != "total" || aggAll.OutputSchema().Columns[4].Name != "min_score" {
 		t.Fatalf("[%s] unexpected aggregate aliases: %+v", sql, aggAll.OutputSchema().Columns)
