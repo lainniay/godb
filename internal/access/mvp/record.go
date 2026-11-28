@@ -220,6 +220,7 @@ func validateRow(tbl *tableData, skipRowID uint64, row datum.Row) error {
 	if len(row) != len(tbl.schema.Columns) {
 		return dberr.ErrSchemaMismatch
 	}
+	var primary, unique []int
 	for i, col := range tbl.schema.Columns {
 		val := row[i]
 		isNull := val.IsNull()
@@ -229,14 +230,33 @@ func validateRow(tbl *tableData, skipRowID uint64, row datum.Row) error {
 		if !isNull && val.Type != col.Type {
 			return dberr.ErrTypeMismatch
 		}
-		if (col.PrimaryKey || col.Unique) && !isNull {
-			for existingID, existingRow := range tbl.rows {
-				if skipRowID != 0 && existingID == skipRowID {
-					continue
-				}
-				if valuesEqual(existingRow[i], val) {
-					return dberr.ErrDuplicateKey
-				}
+		if col.PrimaryKey {
+			primary = append(primary, i)
+		}
+		if col.Unique && !isNull {
+			unique = append(unique, i)
+		}
+	}
+	if len(primary) == 0 && len(unique) == 0 {
+		return nil
+	}
+	for existingID, existingRow := range tbl.rows {
+		if existingID == skipRowID {
+			continue
+		}
+		primaryMatch := len(primary) > 0
+		for _, pos := range primary {
+			if !valuesEqual(existingRow[pos], row[pos]) {
+				primaryMatch = false
+				break
+			}
+		}
+		if primaryMatch {
+			return dberr.ErrDuplicateKey
+		}
+		for _, pos := range unique {
+			if valuesEqual(existingRow[pos], row[pos]) {
+				return dberr.ErrDuplicateKey
 			}
 		}
 	}

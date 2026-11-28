@@ -20,5 +20,7 @@ var (
 	ErrTxnAborted         = errors.New("transaction is aborted; rollback required")
 	ErrTxnClosed          = errors.New("transaction is already closed")
 	ErrTxnConflict        = errors.New("transaction conflict")
+	ErrArenaClosed        = errors.New("page arena is closed")
+	ErrInvalidPage        = errors.New("invalid page reference")
 	ErrCommitUncertain    = errors.New("commit outcome uncertain")
 )
