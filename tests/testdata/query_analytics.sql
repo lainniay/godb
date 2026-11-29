@@ -1,0 +1,12 @@
+CREATE TABLE departments (id INT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE sales (id INT PRIMARY KEY, dept INT, amount INT);
+INSERT INTO departments VALUES (1, 'East'), (2, 'West'), (3, 'North');
+INSERT INTO sales VALUES (1, 1, 20), (2, 1, 10), (3, 1, NULL), (4, 2, 40), (5, NULL, 5), (6, NULL, NULL);
+CREATE INDEX sales_amount ON sales (amount);
+SELECT id FROM sales WHERE amount = NULL ORDER BY id;
+SELECT id FROM sales WHERE amount IS NULL OR NOT (amount >= 20) ORDER BY id;
+SELECT s.id, d.name FROM sales AS s INNER JOIN departments AS d ON s.dept = d.id ORDER BY s.id;
+SELECT s.id, d.name FROM sales AS s LEFT JOIN departments AS d ON s.dept = d.id ORDER BY s.id;
+SELECT dept, COUNT(*) AS n, COUNT(amount) AS nn, SUM(amount) AS total, AVG(amount) AS average, MIN(amount) AS low, MAX(amount) AS high FROM sales GROUP BY dept HAVING COUNT(*) > 1 ORDER BY dept;
+SELECT id, amount FROM sales ORDER BY amount DESC, id LIMIT 5 OFFSET 1;
+SELECT id, amount FROM sales WHERE amount >= 10 AND amount <= 25 ORDER BY amount;
