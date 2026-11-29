@@ -227,7 +227,7 @@ func TestStoreSnapshotDDLAndRows(t *testing.T) {
 	if err := s.Commit(writer); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.db.arena.Checkpoint(); err != nil {
+	if err := s.db.Arena().Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
 	latest := beginStoreTest(t, s)
@@ -239,7 +239,7 @@ func TestStoreSnapshotDDLAndRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := s.db.arena.Stats().ActiveReaders; got != 0 {
+	if got := s.db.Arena().Stats().ActiveReaders; got != 0 {
 		t.Fatalf("finished transactions retained %d snapshots", got)
 	}
 }
@@ -310,11 +310,11 @@ func TestStoreSnapshotCursorSurvivesWriteUpgrade(t *testing.T) {
 			if _, err := s.GetTableByID(txn, f.table.ID); !errors.Is(err, dberr.ErrTableNotFound) {
 				t.Fatalf("transaction does not see its own drop: %v", err)
 			}
-			if got := s.db.arena.Stats().ActiveReaders; got != 1 {
+			if got := s.db.Arena().Stats().ActiveReaders; got != 1 {
 				t.Fatalf("upgraded writer retained %d snapshots, want 1 for its old cursors", got)
 			}
 			checkSnapshotCursors(t, f, records, index)
-			if got := s.db.arena.Stats().ActiveReaders; got != 0 {
+			if got := s.db.Arena().Stats().ActiveReaders; got != 0 {
 				t.Fatalf("exhausted cursors retained %d snapshots", got)
 			}
 			if finish == "commit" {
@@ -326,7 +326,7 @@ func TestStoreSnapshotCursorSurvivesWriteUpgrade(t *testing.T) {
 				t.Fatal(err)
 			}
 			requireSnapshotCursorsClosed(t, records, index)
-			if got := s.db.arena.Stats().ActiveReaders; got != 0 {
+			if got := s.db.Arena().Stats().ActiveReaders; got != 0 {
 				t.Fatalf("finished writer retained %d snapshots", got)
 			}
 			latest := beginStoreTest(t, s)
@@ -398,7 +398,7 @@ func TestStoreSnapshotLongCursorsWhileCheckpointing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshotLSN := s.db.arena.Stats().CommittedLSN
+	snapshotLSN := s.db.Arena().Stats().CommittedLSN
 	done := make(chan error, 1)
 	progress := make(chan struct{})
 	go func() {
@@ -408,7 +408,7 @@ func TestStoreSnapshotLongCursorsWhileCheckpointing(t *testing.T) {
 				close(progress)
 				return
 			}
-			if err := s.db.arena.Checkpoint(); err != nil {
+			if err := s.db.Arena().Checkpoint(); err != nil {
 				done <- err
 				close(progress)
 				return
@@ -431,7 +431,7 @@ func TestStoreSnapshotLongCursorsWhileCheckpointing(t *testing.T) {
 			t.Fatal("writer stopped before reaching expected commit count")
 		}
 	}
-	if stats := s.db.arena.Stats(); stats.CheckpointLSN != snapshotLSN || stats.CommittedLSN <= snapshotLSN {
+	if stats := s.db.Arena().Stats(); stats.CheckpointLSN != snapshotLSN || stats.CommittedLSN <= snapshotLSN {
 		t.Fatalf("checkpoint crossed snapshot boundary: %+v, want LSN %d", stats, snapshotLSN)
 	}
 	checkSnapshotCursors(t, f, records, index)
@@ -441,10 +441,10 @@ func TestStoreSnapshotLongCursorsWhileCheckpointing(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireSnapshotCursorsClosed(t, records, index)
-	if err := s.db.arena.Checkpoint(); err != nil {
+	if err := s.db.Arena().Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	if stats := s.db.arena.Stats(); stats.CheckpointLSN != stats.CommittedLSN || stats.ActiveReaders != 0 {
+	if stats := s.db.Arena().Stats(); stats.CheckpointLSN != stats.CommittedLSN || stats.ActiveReaders != 0 {
 		t.Fatalf("checkpoint did not catch up after ending reader: %+v", stats)
 	}
 }
@@ -489,7 +489,7 @@ func TestStoreSnapshotConcurrentReadWrite(t *testing.T) {
 				return
 			}
 			if i%4 == 0 {
-				if err := f.store.db.arena.Checkpoint(); err != nil {
+				if err := f.store.db.Arena().Checkpoint(); err != nil {
 					failures <- err
 					return
 				}
@@ -660,7 +660,7 @@ func TestStoreSnapshotCloseRace(t *testing.T) {
 	if _, _, err := writerRecords.Next(); !errors.Is(err, dberr.ErrTxnClosed) {
 		t.Fatalf("writer cursor after Close = %v", err)
 	}
-	if got := s.db.arena.Stats().ActiveReaders; got != 0 {
+	if got := s.db.Arena().Stats().ActiveReaders; got != 0 {
 		t.Fatalf("closed store retained %d snapshots", got)
 	}
 }

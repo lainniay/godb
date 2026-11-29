@@ -1,0 +1,17 @@
+CREATE TABLE inventory (id INT PRIMARY KEY, sku TEXT NOT NULL UNIQUE, qty INT NOT NULL DEFAULT 0, note TEXT);
+CREATE TABLE disposable (id INT PRIMARY KEY);
+INSERT INTO disposable VALUES (1);
+DROP TABLE disposable;
+INSERT INTO inventory (id, sku) VALUES (1, '甲');
+INSERT INTO inventory VALUES (2, 'B;2', 5, 'keep'), (3, 'C3', 9, NULL);
+SELECT id, sku, qty FROM inventory ORDER BY id;
+ALTER TABLE inventory ADD COLUMN region TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE inventory RENAME COLUMN qty TO stock;
+ALTER TABLE inventory DROP COLUMN note;
+ALTER TABLE inventory RENAME TO products;
+UPDATE products SET stock = stock + 2 WHERE id = 2;
+DELETE FROM products WHERE id = 3;
+CREATE UNIQUE INDEX product_region_sku ON products (region, sku);
+CREATE INDEX disposable_stock ON products (stock);
+DROP INDEX disposable_stock;
+SELECT id, sku, stock, region FROM products ORDER BY id;

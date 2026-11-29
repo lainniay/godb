@@ -24,7 +24,7 @@ res, err := exec.Execute(txn, stmt)
 err = txnMgr.Commit(txn) // 或 txnMgr.Rollback(txn)
 ```
 
-> **职责边界**：`cmd/godb/main.go` 仅作为组合根负责依赖注入；多语句脚本的语句边界切分属于 `SQL Interpreter` 词法/语法阶段职责，外层仅逐条驱动 `Compile -> Execute`。
+> **职责边界**：`cmd/godb/main.go` 负责装配依赖。`cmd/godb` 的输入驱动识别续行和脚本语句边界，并逐条编译、优化和执行。SQL 语法解析和语义绑定由 `SQL Interpreter` 负责。
 
 ---
 
@@ -125,6 +125,7 @@ go test -v ./internal/interpreter/...
 
 * `TxnContext.CatalogView()` 在 `TxnActive` 期间必须反映本事务内尚未提交的 DDL 变更（Read-Your-Own-Writes）。
 * `Executor.Execute(txn, stmt)` 需支持 `*plan.TransactionControl`：收到 `TxnRollback`（即使处于 `TxnAborted`）时调用 `txnMgr.Rollback(txn)`；收到 `TxnCommit` 时调用 `txnMgr.Commit(txn)`。
+* `Compile` 识别事务控制语句时无需查询 `CatalogView`，使会话可以在目录访问受限的 `TxnAborted` 状态下识别 `ROLLBACK`。会话在 `BEGIN` 时保留用于编译的事务，后续语句使用该事务的目录视图。执行 Plan 失败时由 `Executor` 触发 Abort，单独的编译或优化失败保留显式事务状态。
 
 ### 3. 算子、求值与数据流语义
 

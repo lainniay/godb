@@ -18,6 +18,23 @@ GoDB 按职责划分为 **4 个层次（Layer）** 与 **3 个层间接口**，�
 - `internal/dberr`：跨层统一的哨兵错误定义。
 - `internal/datum`：纯标量值模型（`DataType`、`TriBool`、`Value`）与逻辑行模型（`Row`）。
 
+## 命令行
+
+```sh
+go run ./cmd/godb
+go run ./cmd/godb app.db -c '.stats'
+go run ./cmd/godb app.db -f init.sql
+cat init.sql | go run ./cmd/godb app.db
+```
+
+省略数据库路径或指定 `:memory:` 使用临时内存库。传入文件路径时自动打开或创建分页库。交互模式下输入 `.help` 查看命令。
+
+在 REPL 中按 Ctrl-C 会退出整个会话，丢弃尚未执行的多行输入，并在关闭数据库前回滚活动的显式事务。
+
+用 `-mode table|csv|json|line` 选择输出格式。`-headers=false` 隐藏表格和 CSV 表头。`-null` 设置文本格式的空值显示。JSON 每条查询输出一行包含 `columns` 和 `rows` 的对象。用 `-timer` 在标准错误上显示耗时，用 `-log-level debug|info|warn|error` 开启日志，或用 `-log-file` 写入日志文件。
+
+当前 CLI 已可查看目录和分页状态、运行 Checkpoint，并用 MVP Interpreter 解释已注册的 SQL 样例。通用 SQL 的执行仍依赖 Interpreter 和 Execution Layer 的实现。
+
 ## 构建与测试
 
 ```bash

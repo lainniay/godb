@@ -406,12 +406,12 @@ func TestStoreUnindexedFloatConstraint(t *testing.T) {
 func TestStoreMaxExclusiveBoundValidatesIndexRoot(t *testing.T) {
 	f := seedStoreSnapshot(t, 1, 0)
 	s := f.store
-	m, err := s.db.table(f.table.ID)
+	m, err := s.db.Table(f.table.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx := m.indexes[0]
-	page, err := s.db.arena.Page(idx.root)
+	idx := m.Indexes[0]
+	page, err := s.db.Arena().Page(idx.Root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,11 +423,11 @@ func TestStoreMaxExclusiveBoundValidatesIndexRoot(t *testing.T) {
 	}
 	txn := beginStoreTest(t, s)
 	start := access.ExclusiveBound(datum.IntValue(math.MaxInt64))
-	checkStoreTestIndex(t, s, txn, f.table.ID, idx.schema.ID, access.KeyRange{
+	checkStoreTestIndex(t, s, txn, f.table.ID, idx.Schema.ID, access.KeyRange{
 		Start: start,
 		End:   access.InclusiveBound(datum.IntValue(0)),
 	})
-	it, err := s.IndexScan(txn, f.table.ID, idx.schema.ID, access.KeyRange{
+	it, err := s.IndexScan(txn, f.table.ID, idx.Schema.ID, access.KeyRange{
 		Start: start,
 	})
 	if err == nil {
