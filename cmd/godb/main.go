@@ -1,16 +1,25 @@
 package main
 
 import (
-	accessmvp "github.com/lainniay/godb/internal/access/mvp"
-	"github.com/lainniay/godb/internal/execution"
-	interpmvp "github.com/lainniay/godb/internal/interpreter/mvp"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/lainniay/godb/cmd/godb/internal/shell"
 )
 
 func main() {
-	store := accessmvp.NewStore()
-	interp := interpmvp.NewInterpreter()
-	txnMgr := execution.NewTxnManager(store)
-	exec := execution.NewExecutor(store, txnMgr)
-
-	_, _, _ = interp, txnMgr, exec
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := shell.Run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stop()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, context.Canceled) {
+			os.Exit(130)
+		}
+		os.Exit(1)
+	}
 }

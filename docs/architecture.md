@@ -69,7 +69,7 @@ Physical Layer
 
 | 目录 | 职责 |
 | :--- | :--- |
-| `cmd/godb/` | 命令行组合根，组装各层依赖 |
+| `cmd/godb/` | 组装各层依赖，管理 CLI 会话、输入和结果输出 |
 | `internal/dberr/` | 跨层统一哨兵错误定义 |
 | `internal/datum/` | 纯标量值模型（`DataType`、`TriBool`、`Value`）与行模型（`Row`） |
 | `internal/interpreter/` | `SQL Interpreter` 与 `Optimizer` 接口定义 |
@@ -79,8 +79,10 @@ Physical Layer
 | `internal/execution/exectest/` | `Execution Layer` 端到端契约测试套件 |
 | `internal/execution/plan/` | `Execution Plan` 静态契约（`Statement`、`Plan`、`Expr`、`OutputSchema`） |
 | `internal/access/` | `Data Access` 接口及元数据、`RowKey`、`KeyRange` 模型 |
+| `internal/access/accesstest/` | `Data Access` 跨实现契约测试套件 |
 | `internal/access/mvp/` | 内存原型存储引擎与单元测试 |
-| `internal/physical/` | 物理存储层包 |
+| `internal/access/paged/` | 分页持久化存储引擎（`Store`）及 `btree/`、`codec/`、`catalog/` 子包 |
+| `internal/physical/` | 物理存储层（页 Arena、Buffer Pool、WAL 组提交、快照与 Checkpoint） |
 | `tests/` | 跨层集成测试与 SQL 功能测试用例 |
 | `docs/` | 需求、架构、接口规范与开发文档 |
 
