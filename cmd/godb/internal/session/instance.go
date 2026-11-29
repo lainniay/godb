@@ -51,6 +51,11 @@ func (i *Instance) Disable(cause error) error {
 }
 
 func (i *Instance) Close() error {
+	select {
+	case <-i.closed:
+		return i.closeErr
+	default:
+	}
 	i.closeOnce.Do(func() {
 		go i.closeStore()
 	})
@@ -58,11 +63,6 @@ func (i *Instance) Close() error {
 	case <-i.closed:
 		return i.closeErr
 	case <-i.disabled:
-	}
-	select {
-	case <-i.closed:
-		return i.closeErr
-	default:
 	}
 	// 内核 panic 可能遗留存储锁，熔断后只做限时等待
 	timer := time.NewTimer(time.Second)

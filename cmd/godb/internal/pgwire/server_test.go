@@ -357,3 +357,22 @@ func TestPanicDrainsIdleAndStalledConnections(t *testing.T) {
 	default:
 	}
 }
+
+func TestInvalidResultTypeDisablesInstance(t *testing.T) {
+	s := startStorageServer(t, 1, func(i *interpmvp.Interpreter) {
+		i.Register("invalid result", func(access.CatalogView) (plan.Statement, error) {
+			return &plan.ValuesPlan{Output: plan.OutputSchema{Columns: []plan.OutputColumn{{Type: 255}}}}, nil
+		})
+	})
+	conn := s.connect(t)
+	if err := writeFrame(conn, 'Q', []byte("invalid result\x00")); err != nil {
+		t.Fatal(err)
+	}
+	tag, body := recvStorageFrame(t, conn)
+	if tag != 'E' || !bytes.Contains(body, []byte("SFATAL\x00")) || !bytes.Contains(body, []byte("C57P01\x00")) {
+		t.Fatalf("unexpected response %c %q", tag, body)
+	}
+	if err := s.wait(t); !errors.Is(err, session.ErrBroken) {
+		t.Fatalf("server returned %v", err)
+	}
+}

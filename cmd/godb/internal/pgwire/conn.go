@@ -33,6 +33,15 @@ func serveConn(conn net.Conn, sess *session.Session) error {
 		writer: bufio.NewWriter(conn),
 		sess:   sess,
 	}
+	err := c.run()
+	if errors.Is(err, session.ErrBroken) {
+		return c.fatal("57P01", err)
+	}
+	return err
+}
+
+func (c *connection) run() (err error) {
+	defer c.sess.RecoverPanic(&err)
 	ready, err := c.startup()
 	if err != nil || !ready {
 		return err
@@ -68,22 +77,19 @@ func serveConn(conn net.Conn, sess *session.Session) error {
 			if err != nil {
 				return err
 			}
+			if c.sess.Broken() {
+				return session.ErrBroken
+			}
 			state := byte('I')
-			err = c.sess.Request(func() error {
-				if txn := c.sess.ActiveTxn(); txn != nil {
-					switch txn.State() {
-					case execution.TxnActive:
-						state = 'T'
-					case execution.TxnAborted:
-						state = 'E'
-					default:
-						panic("invalid active transaction state")
-					}
+			if txn := c.sess.ActiveTxn(); txn != nil {
+				switch txn.State() {
+				case execution.TxnActive:
+					state = 'T'
+				case execution.TxnAborted:
+					state = 'E'
+				default:
+					panic("invalid active transaction state")
 				}
-				return nil
-			})
-			if err != nil {
-				return c.fatal("57P01", err)
 			}
 			if err := c.ready(state); err != nil {
 				return err
@@ -211,10 +217,8 @@ func (c *connection) query(sql string) error {
 			statementErr = err
 			return err
 		}
-		err = c.sess.Request(func() error {
-			return c.writeOutcome(out)
-		})
-		if errors.Is(err, errResultLimit) || errors.Is(err, session.ErrBroken) {
+		err = c.writeOutcome(out)
+		if errors.Is(err, errResultLimit) {
 			statementErr = err
 		} else {
 			writeErr = err
@@ -229,7 +233,7 @@ func (c *connection) query(sql string) error {
 	case writeErr != nil:
 		return writeErr
 	case errors.Is(statementErr, session.ErrBroken):
-		return c.fatal("57P01", statementErr)
+		return statementErr
 	case statementErr != nil:
 		return writeError(c.writer, "ERROR", sqlState(statementErr), statementErr.Error())
 	case err != nil:

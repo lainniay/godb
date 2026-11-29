@@ -478,3 +478,24 @@ func TestInstanceBreakDuringExecuteSkipsCommit(t *testing.T) {
 		t.Fatalf("in-flight request resumed transaction after failure: err=%v, events=%v", err, mgr.events)
 	}
 }
+
+func TestInstanceBreakDuringExplicitTransactionControl(t *testing.T) {
+	for _, sql := range []string{"COMMIT", "ROLLBACK"} {
+		t.Run(sql, func(t *testing.T) {
+			instance := NewInstance(accessmvp.NewStore(), StoreHooks{}, slog.New(slog.DiscardHandler))
+			s, mgr := sharedFixtureSession(t, instance)
+			if _, err := s.ExecuteSQL("BEGIN"); err != nil {
+				t.Fatal(err)
+			}
+			interp := s.interp
+			s.interp = compileFunc(func(sql string, view access.CatalogView) (plan.Statement, error) {
+				stmt, err := interp.Compile(sql, view)
+				instance.Disable(dberr.ErrCommitUncertain)
+				return stmt, err
+			})
+			if _, err := s.ExecuteSQL(sql); !errors.Is(err, ErrBroken) || mgr.last.State() != execution.TxnActive {
+				t.Fatalf("err=%v, events=%v", err, mgr.events)
+			}
+		})
+	}
+}

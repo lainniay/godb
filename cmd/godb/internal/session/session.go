@@ -67,12 +67,7 @@ func (s *Session) Request(run func() error) (err error) {
 	if s.Broken() {
 		return ErrBroken
 	}
-	defer func() {
-		if failure := recover(); failure != nil {
-			s.instance.logger.Error("database request panicked", "panic", failure, "stack", string(debug.Stack()))
-			err = s.disable(fmt.Errorf("database request panicked: %v", failure))
-		}
-	}()
+	defer s.RecoverPanic(&err)
 	err = run()
 	if errors.Is(err, dberr.ErrCommitUncertain) {
 		return s.disable(err)
@@ -81,6 +76,14 @@ func (s *Session) Request(run func() error) (err error) {
 		return errors.Join(ErrBroken, err)
 	}
 	return err
+}
+
+// RecoverPanic 由会话入口直接 defer 调用，记录内核 panic 并返回实例熔断错误
+func (s *Session) RecoverPanic(err *error) {
+	if failure := recover(); failure != nil {
+		s.instance.logger.Error("database request panicked", "panic", failure, "stack", string(debug.Stack()))
+		*err = s.disable(fmt.Errorf("database request panicked: %v", failure))
+	}
 }
 
 func (s *Session) disable(cause error) error {
@@ -106,14 +109,8 @@ func (s *Session) Close() error {
 
 // Shutdown 回滚未结束的显式事务并关闭底层存储实例
 func (s *Session) Shutdown() error {
-	if !s.ownsInstance {
-		return s.Close()
-	}
-	if s.Broken() {
-		return nil
-	}
 	err := s.Close()
-	if s.Broken() {
+	if !s.ownsInstance || s.Broken() {
 		return err
 	}
 	return errors.Join(err, s.instance.Close())
@@ -137,14 +134,8 @@ func (s *Session) execute(sql string) (Outcome, error) {
 	if err != nil {
 		return Outcome{}, err
 	}
-	if s.Broken() {
-		return Outcome{}, ErrBroken
-	}
 	view := txn.CatalogView()
 	stmt, err := s.interp.Compile(sql, view)
-	if s.Broken() {
-		return Outcome{}, ErrBroken
-	}
 	if err != nil {
 		return Outcome{}, s.rollbackImplicit(txn, err)
 	}
@@ -158,10 +149,10 @@ func (s *Session) execute(sql string) (Outcome, error) {
 	}
 
 	out, err := s.executePlan(txn, view, stmt.(plan.Plan))
-	if s.Broken() {
-		return Outcome{}, ErrBroken
-	}
 	if err == nil {
+		if s.Broken() {
+			return Outcome{}, ErrBroken
+		}
 		err = s.txnMgr.Commit(txn)
 	}
 	if err != nil {
@@ -188,9 +179,6 @@ func (s *Session) executeExplicit(sql string) (Outcome, error) {
 	txn := s.activeTxn
 	view := txn.CatalogView()
 	stmt, err := s.interp.Compile(sql, view)
-	if s.Broken() {
-		return Outcome{}, ErrBroken
-	}
 	control, isControl := stmt.(*plan.TransactionControl)
 	if txn.State() == execution.TxnAborted && (err != nil || !isControl || control.Action != plan.TxnRollback) {
 		return Outcome{}, dberr.ErrTxnAborted
@@ -205,10 +193,10 @@ func (s *Session) executeExplicit(sql string) (Outcome, error) {
 	case plan.TxnBegin:
 		return Outcome{}, errors.New("transaction already active")
 	case plan.TxnCommit, plan.TxnRollback:
-		_, err = s.exec.Execute(txn, control)
 		if s.Broken() {
 			return Outcome{}, ErrBroken
 		}
+		_, err = s.exec.Execute(txn, control)
 		if !errors.Is(err, dberr.ErrCommitUncertain) {
 			switch txn.State() {
 			case execution.TxnCommitted, execution.TxnRolledBack:
@@ -228,9 +216,6 @@ func (s *Session) executePlan(txn execution.TxnContext, view access.CatalogView,
 	p, err := s.optimize(p, view)
 	if err != nil {
 		return Outcome{}, err
-	}
-	if s.Broken() {
-		return Outcome{}, ErrBroken
 	}
 	result, err := s.exec.Execute(txn, p)
 	if err != nil {
@@ -291,9 +276,6 @@ func (s *Session) WithCatalog(use func(access.CatalogView) error) error {
 		txn, err := s.instance.store.Begin()
 		if err != nil {
 			return err
-		}
-		if s.Broken() {
-			return ErrBroken
 		}
 		err = use(TxnCatalog{
 			Store: s.instance.store,
