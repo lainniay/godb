@@ -6,7 +6,9 @@ import (
 	"sync"
 
 	"github.com/lainniay/godb/internal/access"
+	"github.com/lainniay/godb/internal/access/paged/catalog"
 	"github.com/lainniay/godb/internal/dberr"
+	"github.com/lainniay/godb/internal/physical"
 )
 
 var _ access.DataAccess = (*Store)(nil)
@@ -16,7 +18,7 @@ type Store struct {
 	batchMu   sync.Mutex
 	mu        sync.Mutex
 	writeMu   sync.Mutex
-	db        *Database
+	db        *catalog.Database
 	nextTxnID access.TxnID
 	writeTxn  *pagedTxn
 	txns      map[*pagedTxn]struct{}
@@ -28,7 +30,7 @@ type pagedTxn struct {
 	id              access.TxnID
 	store           *Store
 	mu              sync.Mutex
-	snap            *dbSnapshot
+	snap            *catalog.Snapshot
 	writer          bool
 	state           txnState
 	cursors         map[*cursorState]struct{}
@@ -51,7 +53,12 @@ func (t *pagedTxn) ID() access.TxnID {
 
 // CreateStore 创建并打开空的分页数据库
 func CreateStore(path string) (*Store, error) {
-	db, err := Create(path)
+	return CreateStoreWithOptions(path, physical.Options{})
+}
+
+// CreateStoreWithOptions 按指定物理选项创建并打开空的分页数据库
+func CreateStoreWithOptions(path string, opts physical.Options) (*Store, error) {
+	db, err := catalog.CreateWithOptions(path, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -60,19 +67,34 @@ func CreateStore(path string) (*Store, error) {
 
 // OpenStore 打开已有分页数据库
 func OpenStore(path string) (*Store, error) {
-	db, err := Open(path)
+	return OpenStoreWithOptions(path, physical.Options{})
+}
+
+// OpenStoreWithOptions 按指定物理选项打开已有分页数据库
+func OpenStoreWithOptions(path string, opts physical.Options) (*Store, error) {
+	db, err := catalog.OpenWithOptions(path, opts)
 	if err != nil {
 		return nil, err
 	}
 	return newStore(db), nil
 }
 
-func newStore(db *Database) *Store {
+func newStore(db *catalog.Database) *Store {
 	return &Store{
 		db:        db,
 		txns:      make(map[*pagedTxn]struct{}),
 		closeDone: make(chan struct{}),
 	}
+}
+
+// Stats 返回当前缓存与 WAL 统计快照
+func (s *Store) Stats() physical.Stats {
+	return s.db.Arena().Stats()
+}
+
+// Checkpoint 将最老活动快照允许的已提交变更刷入主文件
+func (s *Store) Checkpoint() error {
+	return s.db.Arena().Checkpoint()
 }
 
 // Close 结束活动事务并等待已入队的提交落盘，然后关闭数据库
@@ -124,21 +146,21 @@ func (s *Store) Begin() (access.Txn, error) {
 	if s.isClosed() {
 		return nil, dberr.ErrArenaClosed
 	}
-	snap, err := s.db.snapshot()
+	snap, err := s.db.Snapshot()
 	if err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, errors.Join(dberr.ErrArenaClosed, snap.close())
+		return nil, errors.Join(dberr.ErrArenaClosed, snap.Close())
 	}
 	t := s.registerTxnLocked(snap)
 	s.mu.Unlock()
 	return t, nil
 }
 
-func (s *Store) registerTxnLocked(snap *dbSnapshot) *pagedTxn {
+func (s *Store) registerTxnLocked(snap *catalog.Snapshot) *pagedTxn {
 	s.nextTxnID++
 	t := &pagedTxn{
 		id:    s.nextTxnID,
@@ -162,16 +184,16 @@ func (s *Store) lockTxn(txn access.Txn) (*pagedTxn, error) {
 	return t, nil
 }
 
-func (s *Store) lockRead(txn access.Txn) (*pagedTxn, *readDatabase, error) {
+func (s *Store) lockRead(txn access.Txn) (*pagedTxn, *catalog.ReadDatabase, error) {
 	t, err := s.lockTxn(txn)
 	if err != nil {
 		return nil, nil, err
 	}
 	if t.writer {
 		s.writeMu.Lock()
-		return t, &s.db.readDatabase, nil
+		return t, s.db.ReadView(), nil
 	}
-	return t, &t.snap.readDatabase, nil
+	return t, &t.snap.ReadDatabase, nil
 }
 
 func (t *pagedTxn) unlockRead() {
@@ -212,7 +234,7 @@ func (s *Store) upgradeToWriter(t *pagedTxn) error {
 	case s.closed:
 		s.mu.Unlock()
 		return dberr.ErrArenaClosed
-	case s.writeTxn != nil || s.db.stagedLSN() != t.snap.lsn():
+	case s.writeTxn != nil || s.db.StagedLSN() != t.snap.LSN():
 		s.mu.Unlock()
 		return dberr.ErrTxnConflict
 	}
@@ -231,7 +253,7 @@ func (t *pagedTxn) closeSnapshot() error {
 	if t.snap == nil {
 		return nil
 	}
-	err := t.snap.close()
+	err := t.snap.Close()
 	t.snap = nil
 	return err
 }
@@ -284,7 +306,7 @@ func (s *Store) stageWriter(t *pagedTxn) (<-chan error, error) {
 	if s.isClosed() {
 		return nil, dberr.ErrTxnClosed
 	}
-	done, err := s.db.commitAsync()
+	done, err := s.db.CommitAsync()
 	if err != nil {
 		return nil, err
 	}

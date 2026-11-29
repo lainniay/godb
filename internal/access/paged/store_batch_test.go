@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lainniay/godb/internal/access"
+	"github.com/lainniay/godb/internal/access/paged/catalog"
 	"github.com/lainniay/godb/internal/datum"
 	"github.com/lainniay/godb/internal/dberr"
 	"github.com/lainniay/godb/internal/physical"
@@ -29,13 +30,8 @@ type storeBatchFixture struct {
 func seedStoreBatch(t testing.TB, opts physical.Options) storeBatchFixture {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "batch.db")
-	arena, err := physical.CreateWithOptions(path, pageSize, opts)
+	db, err := catalog.CreateWithOptions(path, opts)
 	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := initializeDatabase(arena)
-	if err != nil {
-		arena.Close()
 		t.Fatal(err)
 	}
 	s := newStore(db)
@@ -103,7 +99,7 @@ func TestStoreBatchCoalescesIndexedWrites(t *testing.T) {
 			GroupCommitDelay:      time.Second,
 		})
 		s := f.store
-		before := s.db.arena.Stats()
+		before := s.db.Arena().Stats()
 		type result struct {
 			key access.RowKey
 			err error
@@ -120,7 +116,7 @@ func TestStoreBatchCoalescesIndexedWrites(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		after := s.db.arena.Stats()
+		after := s.db.Arena().Stats()
 		if commits, batches := after.FlushedCommits-before.FlushedCommits, after.FlushBatches-before.FlushBatches; commits != writers || batches != 1 {
 			t.Fatalf("flushed %d commits in %d batches, want %d commits in one batch", commits, batches, writers)
 		}
@@ -148,7 +144,7 @@ func TestStoreBatchConstraintFailuresRollbackOnlyTheirOwnWrites(t *testing.T) {
 			GroupCommitDelay:      time.Second,
 		})
 		s := f.store
-		before := s.db.arena.Stats()
+		before := s.db.Arena().Stats()
 		var (
 			wg   sync.WaitGroup
 			keys [writers]access.RowKey
@@ -173,7 +169,7 @@ func TestStoreBatchConstraintFailuresRollbackOnlyTheirOwnWrites(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		after := s.db.arena.Stats()
+		after := s.db.Arena().Stats()
 		if commits, batches := after.FlushedCommits-before.FlushedCommits, after.FlushBatches-before.FlushBatches; commits != writers/3 || batches != 1 {
 			t.Fatalf("flushed %d commits in %d batches, want %d commits in one batch", commits, batches, writers/3)
 		}
@@ -230,7 +226,7 @@ func TestStoreCommitRejectsWriteUpgradePastStagedLSN(t *testing.T) {
 			GroupCommitDelay:      time.Second,
 		})
 		s := f.store
-		before := s.db.arena.Stats()
+		before := s.db.Arena().Stats()
 		stale := beginStoreTest(t, s)
 		defer s.Rollback(stale)
 		writer := beginStoreTest(t, s)
@@ -247,7 +243,7 @@ func TestStoreCommitRejectsWriteUpgradePastStagedLSN(t *testing.T) {
 			committed <- s.Commit(writer)
 		}()
 		synctest.Wait()
-		stats := s.db.arena.Stats()
+		stats := s.db.Arena().Stats()
 		if stats.StagedLSN != before.CommittedLSN+1 || stats.CommittedLSN != before.CommittedLSN {
 			t.Fatalf("Commit should be staged while awaiting WAL sync: %+v", stats)
 		}
@@ -273,7 +269,7 @@ func TestStoreCommitRejectsWriteUpgradePastStagedLSN(t *testing.T) {
 			})
 		}()
 		synctest.Wait()
-		stats = s.db.arena.Stats()
+		stats = s.db.Arena().Stats()
 		if stats.StagedLSN != before.CommittedLSN+2 || stats.CommittedLSN != before.CommittedLSN {
 			t.Fatalf("Batch did not enter the commit pipeline: %+v", stats)
 		}
@@ -320,7 +316,7 @@ func TestStoreBatchConcurrentSnapshotsAndCheckpoint(t *testing.T) {
 		DisableTimerCheckpoint: true,
 	})
 	s := f.store
-	baseline := s.db.arena.Stats().CommittedLSN
+	baseline := s.db.Arena().Stats().CommittedLSN
 	start, done := make(chan struct{}), make(chan struct{})
 	failures := make(chan error, readers+writers)
 	var writes, reads sync.WaitGroup
@@ -371,7 +367,7 @@ func TestStoreBatchConcurrentSnapshotsAndCheckpoint(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		stats := s.db.arena.Stats()
+		stats := s.db.Arena().Stats()
 		if stats.CommittedLSN != want || stats.ActiveReaders != 0 {
 			t.Fatalf("after concurrent transactions: %+v, want LSN %d and no readers", stats, want)
 		}
@@ -404,7 +400,7 @@ func (f storeBatchFixture) checkSnapshotVersion(baseline uint64) error {
 	if err != nil {
 		return err
 	}
-	if lsn := txn.(*pagedTxn).snap.lsn(); lsn != baseline+uint64(version) {
+	if lsn := txn.(*pagedTxn).snap.LSN(); lsn != baseline+uint64(version) {
 		return fmt.Errorf("snapshot at LSN %d read version %d, want version %d", lsn, version, lsn-baseline)
 	}
 	label := datum.TextValue(strconv.Itoa(version))
@@ -430,7 +426,7 @@ func TestStoreBatchCloseDrainsStagedWritesAndDiscardsActiveWrites(t *testing.T) 
 			GroupCommitDelay:      time.Hour,
 		})
 		s := f.store
-		before := s.db.arena.Stats()
+		before := s.db.Arena().Stats()
 		reader := beginStoreTest(t, s)
 		batched := make(chan error, 1)
 		var stagedKey access.RowKey
@@ -442,7 +438,7 @@ func TestStoreBatchCloseDrainsStagedWritesAndDiscardsActiveWrites(t *testing.T) 
 			})
 		}()
 		synctest.Wait()
-		if stats := s.db.arena.Stats(); stats.StagedLSN != before.CommittedLSN+1 || stats.CommittedLSN != before.CommittedLSN {
+		if stats := s.db.Arena().Stats(); stats.StagedLSN != before.CommittedLSN+1 || stats.CommittedLSN != before.CommittedLSN {
 			t.Fatalf("expected a staged commit before Close: %+v", stats)
 		}
 		requireBatchWaiting(t, batched)
@@ -496,7 +492,7 @@ func TestStoreBatchCloseDrainsStagedWritesAndDiscardsActiveWrites(t *testing.T) 
 		if _, _, err := s.Get(reader, f.table, f.seed); !errors.Is(err, dberr.ErrTxnClosed) {
 			t.Fatalf("snapshot remained usable after Close: %v", err)
 		}
-		if stats := s.db.arena.Stats(); stats.ActiveReaders != 0 || stats.CommittedLSN != before.CommittedLSN+1 {
+		if stats := s.db.Arena().Stats(); stats.ActiveReaders != 0 || stats.CommittedLSN != before.CommittedLSN+1 {
 			t.Fatalf("after Close: %+v", stats)
 		}
 
@@ -546,7 +542,7 @@ func TestStoreBatchCallbackPanicRollsBackAndPropagates(t *testing.T) {
 func TestStoreBatchCallbackCanEndItsTransaction(t *testing.T) {
 	f := seedStoreBatch(t, physical.Options{})
 	s := f.store
-	before := s.db.arena.Stats().CommittedLSN
+	before := s.db.Arena().Stats().CommittedLSN
 	kept, discarded := batchRow(1, "kept"), batchRow(2, "discarded")
 	var key access.RowKey
 	if err := s.Batch(func(txn access.Txn) error {
@@ -567,7 +563,7 @@ func TestStoreBatchCallbackCanEndItsTransaction(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if lsn := s.db.arena.Stats().CommittedLSN; lsn != before+1 {
+	if lsn := s.db.Arena().Stats().CommittedLSN; lsn != before+1 {
 		t.Fatalf("callback ended its own txn at LSN %d, want %d", lsn, before+1)
 	}
 	reader := beginStoreTest(t, s)
@@ -655,7 +651,7 @@ func TestStoreUncertainCommitClosesActiveTransactions(t *testing.T) {
 	if _, _, err := records.Next(); !errors.Is(err, dberr.ErrTxnClosed) {
 		t.Fatalf("snapshot cursor after uncertain commit: %v", err)
 	}
-	if n := s.db.arena.Stats().ActiveReaders; n != 0 {
+	if n := s.db.Arena().Stats().ActiveReaders; n != 0 {
 		t.Fatalf("%d snapshots retained after uncertain commit", n)
 	}
 }

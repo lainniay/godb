@@ -97,7 +97,7 @@ func BenchmarkStoreBatchCommit(b *testing.B) {
 		b.Run(fmt.Sprintf("%dWriters", workers), func(b *testing.B) {
 			f := seedStoreSnapshot(b, 64, 0)
 			s := f.store
-			before := s.db.arena.Stats()
+			before := s.db.Arena().Stats()
 			var wg sync.WaitGroup
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -124,7 +124,7 @@ func BenchmarkStoreBatchCommit(b *testing.B) {
 			}
 			wg.Wait()
 			b.StopTimer()
-			after := s.db.arena.Stats()
+			after := s.db.Arena().Stats()
 			commits := after.FlushedCommits - before.FlushedCommits
 			batches := after.FlushBatches - before.FlushBatches
 			if commits != uint64(b.N) || batches == 0 {

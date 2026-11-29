@@ -1,4 +1,4 @@
-package paged
+package btree
 
 import (
 	"bytes"
@@ -766,7 +766,7 @@ func TestReadBTreeSharedRootReturnsIndependentRows(t *testing.T) {
 	reader := snapshotPageReader{
 		snapshot: snapshot,
 	}
-	view, err := openReadBTree(reader, tree.RootPageID())
+	view, err := OpenReadBTree(reader, tree.RootPageID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -781,7 +781,7 @@ func TestReadBTreeSharedRootReturnsIndependentRows(t *testing.T) {
 		t.Fatalf("scan modified cached root: %q, %v, %v", row, found, err)
 	}
 	row[0]++
-	row, found, err = view.find(key)
+	row, found, err = view.FindBorrowed(key)
 	if err != nil || !found || string(row) != "row" {
 		t.Fatalf("Find modified cached root: %q, %v, %v", row, found, err)
 	}

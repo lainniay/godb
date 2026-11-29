@@ -169,7 +169,7 @@
 2. 物理空间分配、回收与持久化存储管理。
 3. 事务撤销与崩溃恢复的底层日志/状态支撑。
 
-分页数据库使用 4096 字节页。`paged.Create(path)` 初始化 Page 0、表目录根和系统 Schema 树，并提交空库。`paged.Open(path)` 核对 Arena 文件头中的页大小，再读取 Page 0 和两个根。库内的 BTree 共用这个 Arena。
+分页数据库使用 4096 字节页。`catalog.Create(path)` 初始化 Page 0、表目录根和系统 Schema 树，并提交空库。`catalog.Open(path)` 核对 Arena 文件头中的页大小，再读取 Page 0 和两个根。库内的 BTree 共用这个 Arena。
 
 ### 全局元数据与表目录
 
@@ -198,7 +198,7 @@ TableDirectory 使用 TableID 的高 9 位选择 L1 槽，低 9 位选择 L2 槽
 
 ### 分页树中的行与 Schema 编码
 
-`paged.EncodeRow(schema, row)` 的结果可直接传给 `BTree.Add` 或 `BTree.Update`。`Find` 或 `Scan` 读回的字节由 `paged.DecodeRow(schema, data)` 还原。读写双方须使用相同的列布局，列的顺序和类型由传入的 Schema 决定。单条编码结果能否装入叶页，由 BTree 写入入口检查。
+`codec.EncodeRow(schema, row)` 的结果可直接传给 `btree.BTree.Add` 或 `btree.BTree.Update`。`Find` 或 `Scan` 读回的字节由 `codec.DecodeRow(schema, data)` 还原。读写双方须使用相同的列布局，列的顺序和类型由传入的 Schema 决定。单条编码结果能否装入叶页，由 BTree 写入入口检查。
 
 行首为 `⌈列数 / 8⌉` 字节的 NULL 位图。第 `i` 列占字节 `i / 8` 的位 `i % 8`，置位表示 NULL，末字节未使用的高位为零。位图之后按列顺序紧接各非 NULL 值。INT 使用 8 字节二进制补码，FLOAT 使用 8 字节 IEEE 754 位模式，BOOL 使用单字节 0 或 1，TEXT 使用 4 字节无符号长度加原始字符串字节。所有多字节数值采用大端序。
 

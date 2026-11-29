@@ -1,4 +1,4 @@
-package paged
+package btree
 
 import (
 	"bytes"
@@ -11,8 +11,14 @@ import (
 )
 
 const (
-	rowKeySize        = 8
-	pageIDSize        = 8
+	PageSize   = 4096
+	RowKeySize = 8
+	PageIDSize = 8
+	MaxRowSize = leafCapacity - leafEntryOverhead
+
+	pageSize          = PageSize
+	rowKeySize        = RowKeySize
+	pageIDSize        = PageIDSize
 	nodeHeaderSize    = 1 + 1 + 2 // 节点类型、标志位、条目数
 	leafEntryOverhead = rowKeySize + 2
 	leafCapacity      = pageSize - nodeHeaderSize - pageIDSize

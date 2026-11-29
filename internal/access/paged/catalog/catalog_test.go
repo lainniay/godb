@@ -1,4 +1,4 @@
-package paged
+package catalog
 
 import (
 	"bytes"
@@ -7,22 +7,46 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/lainniay/godb/internal/access"
+	"github.com/lainniay/godb/internal/access/paged/btree"
+	"github.com/lainniay/godb/internal/access/paged/codec"
 	"github.com/lainniay/godb/internal/datum"
 	"github.com/lainniay/godb/internal/dberr"
 	"github.com/lainniay/godb/internal/physical"
 )
 
-func testTableMeta() tableMeta {
-	return tableMeta{
-		id:      513,
-		version: 3,
-		name:    "observations",
-		columns: []access.ColumnSchema{
+func checkMetaCodec(t *testing.T, want TableMeta, decode func([]byte) (TableMeta, error)) []byte {
+	t.Helper()
+	data, err := encodeTableMeta(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decode(data)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded = %#v, want %#v, err=%v", got, want, err)
+	}
+	for end := range len(data) {
+		if _, err := decode(data[:end]); err == nil {
+			t.Fatalf("accepted truncated metadata at %d", end)
+		}
+	}
+	if _, err := decode(append(bytes.Clone(data), 0)); err == nil {
+		t.Fatal("accepted metadata with trailing byte")
+	}
+	return data
+}
+
+func testTableMeta() TableMeta {
+	return TableMeta{
+		ID:      513,
+		Version: 3,
+		Name:    "observations",
+		Columns: []access.ColumnSchema{
 			{
 				ID:   7,
 				Name: "count",
@@ -35,42 +59,42 @@ func testTableMeta() tableMeta {
 				Default: new(datum.TextValue("sample")),
 			},
 		},
-		indexes: []tableIndex{
+		Indexes: []TableIndex{
 			{
-				schema: access.IndexSchema{
+				Schema: access.IndexSchema{
 					ID:        13,
 					TableID:   513,
 					Name:      "tag_count",
 					ColumnIDs: []access.ColumnID{2, 7},
 				},
-				root: math.MaxUint64,
+				Root: math.MaxUint64,
 			},
 			{
-				schema: access.IndexSchema{
+				Schema: access.IndexSchema{
 					ID:        8,
 					TableID:   513,
 					Name:      "count",
 					ColumnIDs: []access.ColumnID{7},
 				},
-				root: 837,
+				Root: 837,
 			},
 		},
-		nextColumnID: 10,
-		nextRowID:    math.MaxUint64,
+		NextColumnID: 10,
+		NextRowID:    math.MaxUint64,
 	}
 }
 
 func TestTableMetaRecord(t *testing.T) {
 	m := testTableMeta()
-	key := tableMetaKey(m.id)
-	if want := (TreeKey{0, 0, 0, 0, 0, 0, 2, 1}); key != want {
+	key := tableMetaKey(m.ID)
+	if want := (btree.TreeKey{0, 0, 0, 0, 0, 0, 2, 1}); key != want {
 		t.Fatalf("encoded table key %x, want %x", key, want)
 	}
-	read := func(data []byte) (tableMeta, error) {
+	read := func(data []byte) (TableMeta, error) {
 		return decodeTableMeta(key, data)
 	}
-	data := checkSchemaCodec(t, m, encodeTableMeta, read)
-	prefix, err := EncodeTableSchema(m.tableSchema())
+	data := checkMetaCodec(t, m, read)
+	prefix, err := codec.EncodeTableSchema(m.TableSchema())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,62 +107,62 @@ func TestTableMetaRecord(t *testing.T) {
 	if !bytes.Equal(data, want) {
 		t.Fatalf("encoded table metadata %x, want %x", data, want)
 	}
-	if _, err := decodeTableMeta(tableMetaKey(m.id+1), data); err == nil {
+	if _, err := decodeTableMeta(tableMetaKey(m.ID+1), data); err == nil {
 		t.Fatal("decoded a schema with a different key")
 	}
-	m.indexes = nil
-	checkSchemaCodec(t, m, encodeTableMeta, read)
+	m.Indexes = nil
+	checkMetaCodec(t, m, read)
 }
 
 func TestTableMetaInvalidReferences(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		edit func(*tableMeta)
+		edit func(*TableMeta)
 	}{
-		{"table ID zero", func(m *tableMeta) {
-			m.id = 0
+		{"table ID zero", func(m *TableMeta) {
+			m.ID = 0
 		}},
-		{"unsupported table ID", func(m *tableMeta) {
-			m.id = maxTableID + 1
+		{"unsupported table ID", func(m *TableMeta) {
+			m.ID = maxTableID + 1
 		}},
-		{"unissued column ID", func(m *tableMeta) {
-			m.nextColumnID = 6
+		{"unissued column ID", func(m *TableMeta) {
+			m.NextColumnID = 6
 		}},
-		{"duplicate column ID", func(m *tableMeta) {
-			m.columns[0].ID = 2
+		{"duplicate column ID", func(m *TableMeta) {
+			m.Columns[0].ID = 2
 		}},
-		{"missing column", func(m *tableMeta) {
-			m.indexes[0].schema.ColumnIDs[0] = 3
+		{"missing column", func(m *TableMeta) {
+			m.Indexes[0].Schema.ColumnIDs[0] = 3
 		}},
-		{"duplicate index column", func(m *tableMeta) {
-			m.indexes[0].schema.ColumnIDs[0] = 7
+		{"duplicate index column", func(m *TableMeta) {
+			m.Indexes[0].Schema.ColumnIDs[0] = 7
 		}},
-		{"wrong index owner", func(m *tableMeta) {
-			m.indexes[0].schema.TableID++
+		{"wrong index owner", func(m *TableMeta) {
+			m.Indexes[0].Schema.TableID++
 		}},
-		{"duplicate index ID", func(m *tableMeta) {
-			m.indexes[1].schema.ID = 13
+		{"duplicate index ID", func(m *TableMeta) {
+			m.Indexes[1].Schema.ID = 13
 		}},
-		{"duplicate index root", func(m *tableMeta) {
-			m.indexes[1].root = m.indexes[0].root
+		{"duplicate index root", func(m *TableMeta) {
+			m.Indexes[1].Root = m.Indexes[0].Root
 		}},
-		{"meta page as index root", func(m *tableMeta) {
-			m.indexes[1].root = 0
+		{"meta page as index root", func(m *TableMeta) {
+			m.Indexes[1].Root = 0
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := testTableMeta()
 			tc.edit(&m)
-			data, err := EncodeTableSchema(m.tableSchema())
+			data, err := codec.EncodeTableSchema(m.TableSchema())
 			if err != nil {
 				t.Fatal(err)
 			}
-			data = binary.BigEndian.AppendUint32(data, uint32(m.nextColumnID))
-			data = binary.BigEndian.AppendUint64(data, m.nextRowID)
-			for _, index := range m.indexes {
-				data = binary.BigEndian.AppendUint64(data, uint64(index.root))
+			data = binary.BigEndian.AppendUint32(data, uint32(m.NextColumnID))
+			data = binary.BigEndian.AppendUint64(data, m.NextRowID)
+			for _, index := range m.Indexes {
+				data = binary.BigEndian.AppendUint64(data, uint64(index.Root))
 			}
-			if _, err := decodeTableMeta(tableMetaKey(m.id), data); err == nil {
+			if _, err := decodeTableMeta(tableMetaKey(m.ID), data); err == nil {
 				t.Fatal("accepted corrupt schema tree record")
 			}
 		})
@@ -199,13 +223,13 @@ func createCatalogTestTable(t *testing.T, db *Database, name string) *access.Tab
 	return schema
 }
 
-func writeCatalogTestRow(t *testing.T, db *Database, schema *access.TableSchema, row datum.Row) TreeKey {
+func writeCatalogTestRow(t *testing.T, db *Database, schema *access.TableSchema, row datum.Row) btree.TreeKey {
 	t.Helper()
 	tree, err := db.TableTree(schema.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := EncodeRow(*schema, row)
+	data, err := codec.EncodeRow(*schema, row)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +243,7 @@ func writeCatalogTestRow(t *testing.T, db *Database, schema *access.TableSchema,
 	return key
 }
 
-func checkCatalogTestRow(t *testing.T, db *Database, id access.TableID, key TreeKey, want datum.Row) {
+func checkCatalogTestRow(t *testing.T, db *Database, id access.TableID, key btree.TreeKey, want datum.Row) {
 	t.Helper()
 	schema, err := db.GetTableByID(id)
 	if err != nil {
@@ -233,7 +257,7 @@ func checkCatalogTestRow(t *testing.T, db *Database, id access.TableID, key Tree
 	if !found || err != nil {
 		t.Fatalf("lookup table %d key %x: found %v, err %v", id, key, found, err)
 	}
-	got, err := DecodeRow(*schema, data)
+	got, err := codec.DecodeRow(*schema, data)
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("row in table %d: got %v, want %v, err %v", id, got, want, err)
 	}
@@ -259,13 +283,13 @@ func TestCatalogDropCommitAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := db.table(a.ID)
+	m, err := db.Table(a.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	roots := []physical.PageID{tree.RootPageID()}
-	for _, index := range m.indexes {
-		roots = append(roots, index.root)
+	for _, index := range m.Indexes {
+		roots = append(roots, index.Root)
 	}
 	verifyDrop := func() {
 		t.Helper()
@@ -298,11 +322,11 @@ func TestCatalogDropCommitAndRollback(t *testing.T) {
 		t.Fatalf("list after rollback: %+v, %v", list, err)
 	}
 	checkCatalogTestRow(t, db, a.ID, keyA, rowA)
-	if _, err := OpenBTree(db.arena, roots[0]); err != nil {
+	if _, err := btree.OpenBTree(db.arena, roots[0]); err != nil {
 		t.Fatalf("restored record tree: %v", err)
 	}
 	for _, id := range roots[1:] {
-		if _, err := OpenIndexTree(db.arena, id); err != nil {
+		if _, err := btree.OpenIndexTree(db.arena, id); err != nil {
 			t.Fatalf("restored index tree root %d: %v", id, err)
 		}
 	}
@@ -325,7 +349,7 @@ func TestCatalogAlterPreservesIdentityAndRows(t *testing.T) {
 	schema := createCatalogTestTable(t, db, "users")
 	row := datum.Row{datum.IntValue(1), datum.TextValue("Ada")}
 	key := writeCatalogTestRow(t, db, schema, row)
-	m, err := db.table(schema.ID)
+	m, err := db.Table(schema.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,17 +375,17 @@ func TestCatalogAlterPreservesIdentityAndRows(t *testing.T) {
 		t.Fatalf("old name lookup: %v", err)
 	}
 	byName, err := db.GetTableByName("accounts")
-	if err != nil || byName.ID != m.id || byName.Columns[1].ID != m.columns[1].ID || byName.Columns[1].Name != "label" {
+	if err != nil || byName.ID != m.ID || byName.Columns[1].ID != m.Columns[1].ID || byName.Columns[1].Name != "label" {
 		t.Fatalf("renamed schema: %+v, %v", byName, err)
 	}
 	checkCatalogTestRow(t, db, schema.ID, key, row)
 	alter(&access.DropColumnAction{
 		ColumnName: "label",
 	})
-	if len(schema.Indexes) != 1 || schema.Indexes[0].ID != m.indexes[0].schema.ID {
+	if len(schema.Indexes) != 1 || schema.Indexes[0].ID != m.Indexes[0].Schema.ID {
 		t.Fatalf("indexes after dropping column: %+v", schema.Indexes)
 	}
-	if _, err := db.arena.Page(m.indexes[1].root); !errors.Is(err, dberr.ErrInvalidPage) {
+	if _, err := db.arena.Page(m.Indexes[1].Root); !errors.Is(err, dberr.ErrInvalidPage) {
 		t.Fatalf("removed index root: %v", err)
 	}
 	if err := db.Commit(); err != nil {
@@ -378,7 +402,7 @@ func TestCatalogAlterPreservesIdentityAndRows(t *testing.T) {
 			NotNull: true,
 		},
 	})
-	if got := schema.Columns[1].ID; got <= m.columns[1].ID {
+	if got := schema.Columns[1].ID; got <= m.Columns[1].ID {
 		t.Fatalf("added column reused dropped ID %d", got)
 	}
 	checkCatalogTestRow(t, db, schema.ID, key, datum.Row{row[0], v})
@@ -567,7 +591,7 @@ func TestCatalogCreateIndexBackfillAndPreflight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rowKeys []TreeKey
+	var rowKeys []btree.TreeKey
 	for _, row := range []datum.Row{
 		{datum.IntValue(-7), datum.NullValue()},
 		{datum.IntValue(-7), datum.NullValue()},
@@ -609,21 +633,21 @@ func TestCatalogCreateIndexBackfillAndPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = reopenCatalogTestDB(t, db, path)
-	m, err := db.table(schema.ID)
-	if err != nil || len(m.indexes) != 2 {
-		t.Fatalf("reopened indexes: %+v, %v", m.indexes, err)
+	m, err := db.Table(schema.ID)
+	if err != nil || len(m.Indexes) != 2 {
+		t.Fatalf("reopened indexes: %+v, %v", m.Indexes, err)
 	}
-	tree, err := OpenIndexTree(db.arena, m.indexes[1].root)
+	tree, err := btree.OpenIndexTree(db.arena, m.Indexes[1].Root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantKeys := []TreeKey{rowKeys[2], rowKeys[0], rowKeys[1]}
-	var gotKeys []TreeKey
+	wantKeys := []btree.TreeKey{rowKeys[2], rowKeys[0], rowKeys[1]}
+	var gotKeys []btree.TreeKey
 	for raw, err := range tree.Scan(nil, nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, key, err := decodeIndexKey([]datum.DataType{datum.TypeText}, raw)
+		_, key, err := codec.DecodeIndexKey([]datum.DataType{datum.TypeText}, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -670,7 +694,7 @@ func TestCatalogAddColumnPreflightAndBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := datum.Row{
-		datum.TextValue(strings.Repeat("s", leafCapacity-leafEntryOverhead-14)),
+		datum.TextValue(strings.Repeat("s", btree.MaxRowSize-14)),
 		datum.IntValue(1),
 	}
 	key := writeCatalogTestRow(t, db, schema, row)
@@ -722,26 +746,26 @@ func TestCatalogAddColumnPreflightAndBackfill(t *testing.T) {
 	}
 	db = reopenCatalogTestDB(t, db, path)
 	checkCatalogTestRow(t, db, schema.ID, key, append(row, datum.BoolValue(true)))
-	m, err := db.table(schema.ID)
+	m, err := db.Table(schema.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := OpenIndexTree(db.arena, m.indexes[1].root)
+	tree, err := btree.OpenIndexTree(db.arena, m.Indexes[1].Root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var keys []TreeKey
+	var keys []btree.TreeKey
 	for raw, err := range tree.Scan(nil, nil) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		values, rowKey, err := decodeIndexKey([]datum.DataType{datum.TypeBool}, raw)
+		values, rowKey, err := codec.DecodeIndexKey([]datum.DataType{datum.TypeBool}, raw)
 		if err != nil || !slices.Equal(values, []datum.Value{datum.BoolValue(true)}) {
 			t.Fatalf("added index entry: %v, %v", values, err)
 		}
 		keys = append(keys, rowKey)
 	}
-	if !slices.Equal(keys, []TreeKey{key}) {
+	if !slices.Equal(keys, []btree.TreeKey{key}) {
 		t.Fatalf("index backfill row keys: %x", keys)
 	}
 }
@@ -752,7 +776,7 @@ func TestTableMetaSizeMatchesEncoding(t *testing.T) {
 		datum.NullValue(), datum.IntValue(42), datum.FloatValue(1.5),
 		datum.TextValue("x\x00y"), datum.BoolValue(true),
 	} {
-		col := &m.columns[0]
+		col := &m.Columns[0]
 		col.Default = &v
 		if !v.IsNull() {
 			col.Type = v.Type
@@ -761,9 +785,9 @@ func TestTableMetaSizeMatchesEncoding(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var size binaryWriter
-		if err := size.tableMeta(m); err != nil || size.size != uint64(len(data)) || size.data != nil {
-			t.Fatalf("size with %v = %d, want %d, error %v", v, size.size, len(data), err)
+		var size codec.BinaryWriter
+		if err := writeTableMeta(&size, m); err != nil || size.Size != uint64(len(data)) || size.Data != nil {
+			t.Fatalf("size with %v = %d, want %d, error %v", v, size.Size, len(data), err)
 		}
 	}
 	if allocs := testing.AllocsPerRun(100, func() {

@@ -1,4 +1,4 @@
-package paged
+package catalog
 
 import (
 	"encoding/binary"
@@ -9,135 +9,140 @@ import (
 	"slices"
 
 	"github.com/lainniay/godb/internal/access"
+	"github.com/lainniay/godb/internal/access/paged/btree"
+	"github.com/lainniay/godb/internal/access/paged/codec"
 	"github.com/lainniay/godb/internal/datum"
 	"github.com/lainniay/godb/internal/dberr"
 	"github.com/lainniay/godb/internal/physical"
 )
 
-type tableIndex struct {
-	schema access.IndexSchema
-	root   physical.PageID
+// TableIndex 绑定持久化索引定义与其 B+ Tree 根页号
+type TableIndex struct {
+	Schema access.IndexSchema
+	Root   physical.PageID
 }
 
-type tableMeta struct {
-	id           access.TableID
-	name         string
-	version      access.SchemaVersion
-	columns      []access.ColumnSchema
-	indexes      []tableIndex
-	nextColumnID access.ColumnID
-	nextRowID    uint64
+// TableMeta 描述系统 Schema 树中持久化的单表元数据与自增计数器
+type TableMeta struct {
+	ID           access.TableID
+	Name         string
+	Version      access.SchemaVersion
+	Columns      []access.ColumnSchema
+	Indexes      []TableIndex
+	NextColumnID access.ColumnID
+	NextRowID    uint64
 }
 
-func (m tableMeta) tableSchema() access.TableSchema {
+// TableSchema 构造对外可见的 TableSchema 视图（浅拷贝列定义切片）
+func (m TableMeta) TableSchema() access.TableSchema {
 	s := access.TableSchema{
-		ID:      m.id,
-		Name:    m.name,
-		Version: m.version,
-		Columns: m.columns,
+		ID:      m.ID,
+		Name:    m.Name,
+		Version: m.Version,
+		Columns: m.Columns,
 	}
-	if len(m.indexes) > 0 {
-		s.Indexes = make([]access.IndexSchema, len(m.indexes))
-		for i, index := range m.indexes {
-			s.Indexes[i] = index.schema
+	if len(m.Indexes) > 0 {
+		s.Indexes = make([]access.IndexSchema, len(m.Indexes))
+		for i, index := range m.Indexes {
+			s.Indexes[i] = index.Schema
 		}
 	}
 	return s
 }
 
-func tableMetaKey(id access.TableID) TreeKey {
-	var key TreeKey
+func tableMetaKey(id access.TableID) btree.TreeKey {
+	var key btree.TreeKey
 	binary.BigEndian.PutUint64(key[:], uint64(id))
 	return key
 }
 
-func encodeTableMeta(m tableMeta) ([]byte, error) {
-	w := binaryWriter{
-		data: make([]byte, 0),
+func encodeTableMeta(m TableMeta) ([]byte, error) {
+	w := codec.BinaryWriter{
+		Data: make([]byte, 0),
 	}
-	if err := w.tableMeta(m); err != nil {
+	if err := writeTableMeta(&w, m); err != nil {
 		return nil, err
 	}
-	return w.data, nil
+	return w.Data, nil
 }
 
-func (w *binaryWriter) tableMeta(m tableMeta) error {
-	if err := w.tableHeader(m.id, m.version, m.name, m.columns, len(m.indexes)); err != nil {
+func writeTableMeta(w *codec.BinaryWriter, m TableMeta) error {
+	if err := w.TableHeader(m.ID, m.Version, m.Name, m.Columns, len(m.Indexes)); err != nil {
 		return err
 	}
-	for _, index := range m.indexes {
-		if err := w.index(index.schema); err != nil {
+	for _, index := range m.Indexes {
+		if err := w.Index(index.Schema); err != nil {
 			return err
 		}
 	}
-	w.uint32(uint32(m.nextColumnID))
-	w.uint64(m.nextRowID)
-	for _, index := range m.indexes {
-		w.uint64(uint64(index.root))
+	w.Uint32(uint32(m.NextColumnID))
+	w.Uint64(m.NextRowID)
+	for _, index := range m.Indexes {
+		w.Uint64(uint64(index.Root))
 	}
 	return nil
 }
 
-func decodeTableMeta(key TreeKey, data []byte) (tableMeta, error) {
-	var m tableMeta
-	r := binaryReader(data)
-	schema, err := readTableSchema(&r)
+func decodeTableMeta(key btree.TreeKey, data []byte) (TableMeta, error) {
+	var m TableMeta
+	r := codec.BinaryReader(data)
+	schema, err := r.TableSchema()
 	if err != nil {
 		return m, err
 	}
 	if key != tableMetaKey(schema.ID) {
 		return m, fmt.Errorf("schema tree key does not match table %d", schema.ID)
 	}
-	columnID, err := r.uint32()
+	columnID, err := r.Uint32()
 	if err != nil {
 		return m, err
 	}
-	rowID, err := r.uint64()
+	rowID, err := r.Uint64()
 	if err != nil {
 		return m, err
 	}
-	if len(r)%pageIDSize != 0 || len(r)/pageIDSize != len(schema.Indexes) {
+	if len(r)%btree.PageIDSize != 0 || len(r)/btree.PageIDSize != len(schema.Indexes) {
 		return m, errors.New("index root list length does not match schema")
 	}
-	m.id = schema.ID
-	m.name = schema.Name
-	m.version = schema.Version
-	m.columns = schema.Columns
-	m.nextColumnID = access.ColumnID(columnID)
-	m.nextRowID = rowID
+	m.ID = schema.ID
+	m.Name = schema.Name
+	m.Version = schema.Version
+	m.Columns = schema.Columns
+	m.NextColumnID = access.ColumnID(columnID)
+	m.NextRowID = rowID
 	if len(schema.Indexes) > 0 {
-		m.indexes = make([]tableIndex, len(schema.Indexes))
+		m.Indexes = make([]TableIndex, len(schema.Indexes))
 	}
 	for i, index := range schema.Indexes {
-		m.indexes[i] = tableIndex{
-			schema: index,
-			root:   physical.PageID(binary.BigEndian.Uint64(r)),
+		m.Indexes[i] = TableIndex{
+			Schema: index,
+			Root:   physical.PageID(binary.BigEndian.Uint64(r)),
 		}
-		r = r[pageIDSize:]
+		r = r[btree.PageIDSize:]
 	}
 	return m, m.checkReferences()
 }
 
-func (m tableMeta) checkReferences() error {
-	if m.id == 0 || m.id > maxTableID || m.version == 0 {
-		return fmt.Errorf("invalid table ID %d or version %d", m.id, m.version)
+func (m TableMeta) checkReferences() error {
+	if m.ID == 0 || m.ID > maxTableID || m.Version == 0 {
+		return fmt.Errorf("invalid table ID %d or version %d", m.ID, m.Version)
 	}
-	columns := make(map[access.ColumnID]struct{}, len(m.columns))
-	for _, c := range m.columns {
-		if _, duplicate := columns[c.ID]; c.ID == 0 || c.ID > m.nextColumnID || duplicate {
-			return fmt.Errorf("invalid column ID %d in table %d", c.ID, m.id)
+	columns := make(map[access.ColumnID]struct{}, len(m.Columns))
+	for _, c := range m.Columns {
+		if _, duplicate := columns[c.ID]; c.ID == 0 || c.ID > m.NextColumnID || duplicate {
+			return fmt.Errorf("invalid column ID %d in table %d", c.ID, m.ID)
 		}
 		columns[c.ID] = struct{}{}
 	}
-	indexes := make(map[access.IndexID]struct{}, len(m.indexes))
-	roots := make(map[physical.PageID]struct{}, len(m.indexes))
-	for _, entry := range m.indexes {
-		index := entry.schema
-		if _, duplicate := indexes[index.ID]; index.TableID != m.id || index.ID == 0 || duplicate {
-			return fmt.Errorf("invalid index ID %d or owner %d in table %d", index.ID, index.TableID, m.id)
+	indexes := make(map[access.IndexID]struct{}, len(m.Indexes))
+	roots := make(map[physical.PageID]struct{}, len(m.Indexes))
+	for _, entry := range m.Indexes {
+		index := entry.Schema
+		if _, duplicate := indexes[index.ID]; index.TableID != m.ID || index.ID == 0 || duplicate {
+			return fmt.Errorf("invalid index ID %d or owner %d in table %d", index.ID, index.TableID, m.ID)
 		}
 		indexes[index.ID] = struct{}{}
-		root := entry.root
+		root := entry.Root
 		if _, duplicate := roots[root]; root == 0 || duplicate {
 			return fmt.Errorf("invalid root page %d for index %d", root, index.ID)
 		}
@@ -161,29 +166,30 @@ func (m tableMeta) checkReferences() error {
 
 var _ access.CatalogView = (*Database)(nil)
 
-func (db *readDatabase) table(id access.TableID) (tableMeta, error) {
+// Table 按 TableID 读取并校验系统 Schema 树中的表元数据
+func (db *ReadDatabase) Table(id access.TableID) (TableMeta, error) {
 	key := tableMetaKey(id)
-	data, found, err := db.schemas.find(key)
+	data, found, err := db.schemas.FindBorrowed(key)
 	if err == nil && !found {
 		err = dberr.ErrTableNotFound
 	}
 	if err != nil {
-		var empty tableMeta
+		var empty TableMeta
 		return empty, err
 	}
 	return decodeTableMeta(key, data)
 }
 
-func (db *readDatabase) GetTableByID(id access.TableID) (*access.TableSchema, error) {
-	m, err := db.table(id)
+func (db *ReadDatabase) GetTableByID(id access.TableID) (*access.TableSchema, error) {
+	m, err := db.Table(id)
 	if err != nil {
 		return nil, err
 	}
-	return new(m.tableSchema()), nil
+	return new(m.TableSchema()), nil
 }
 
 // GetTableByName 按表名扫描当前视图的系统 Schema 树
-func (db *readDatabase) GetTableByName(name string) (*access.TableSchema, error) {
+func (db *ReadDatabase) GetTableByName(name string) (*access.TableSchema, error) {
 	for entry, err := range db.schemas.Scan(nil, nil) {
 		if err != nil {
 			return nil, err
@@ -192,15 +198,15 @@ func (db *readDatabase) GetTableByName(name string) (*access.TableSchema, error)
 		if err != nil {
 			return nil, err
 		}
-		if m.name == name {
-			return new(m.tableSchema()), nil
+		if m.Name == name {
+			return new(m.TableSchema()), nil
 		}
 	}
 	return nil, dberr.ErrTableNotFound
 }
 
 // ListTables 按 TableID 递增顺序返回当前视图可见的表
-func (db *readDatabase) ListTables() ([]*access.TableSchema, error) {
+func (db *ReadDatabase) ListTables() ([]*access.TableSchema, error) {
 	var tables []*access.TableSchema
 	for entry, err := range db.schemas.Scan(nil, nil) {
 		if err != nil {
@@ -210,21 +216,22 @@ func (db *readDatabase) ListTables() ([]*access.TableSchema, error) {
 		if err != nil {
 			return nil, err
 		}
-		tables = append(tables, new(m.tableSchema()))
+		tables = append(tables, new(m.TableSchema()))
 	}
 	return tables, nil
 }
 
 // TableTree 通过两级目录打开表记录树
-func (db *Database) TableTree(id access.TableID) (*BTree, error) {
-	root, err := db.tableRoot(id)
+func (db *Database) TableTree(id access.TableID) (*btree.BTree, error) {
+	root, err := db.TableRoot(id)
 	if err != nil {
 		return nil, err
 	}
-	return OpenBTree(db.arena, root)
+	return btree.OpenBTree(db.arena, root)
 }
 
-func (db *readDatabase) tableRoot(id access.TableID) (physical.PageID, error) {
+// TableRoot 在两级表目录中查找指定表的记录树根页号
+func (db *ReadDatabase) TableRoot(id access.TableID) (physical.PageID, error) {
 	root, found, err := db.directory.lookup(id)
 	if err != nil {
 		return 0, err
@@ -235,11 +242,11 @@ func (db *readDatabase) tableRoot(id access.TableID) (physical.PageID, error) {
 	return root, nil
 }
 
-func (db *Database) saveTable(m tableMeta) error {
-	return db.schemas.update(tableMetaKey(m.id), encodeValidatedTableMeta(m))
+func (db *Database) saveTable(m TableMeta) error {
+	return db.schemas.UpdateRaw(tableMetaKey(m.ID), encodeValidatedTableMeta(m))
 }
 
-func encodeValidatedTableMeta(m tableMeta) []byte {
+func encodeValidatedTableMeta(m TableMeta) []byte {
 	data, err := encodeTableMeta(m)
 	if err != nil {
 		panic(err)
@@ -248,27 +255,28 @@ func encodeValidatedTableMeta(m tableMeta) []byte {
 }
 
 // AllocateRowKey 从表的持久化计数器签发当前批次的新行键
-func (db *Database) AllocateRowKey(id access.TableID) (TreeKey, error) {
-	var key TreeKey
-	m, err := db.table(id)
+func (db *Database) AllocateRowKey(id access.TableID) (btree.TreeKey, error) {
+	var key btree.TreeKey
+	m, err := db.Table(id)
 	if err != nil {
 		return key, err
 	}
-	return db.allocateRowKey(&m)
+	return db.AllocateRowKeyForMeta(&m)
 }
 
-func (db *Database) allocateRowKey(m *tableMeta) (TreeKey, error) {
-	var key TreeKey
-	if m.nextRowID == math.MaxUint64 {
+// AllocateRowKeyForMeta 递增已加载表元数据的行计数器并同步落入当前批次
+func (db *Database) AllocateRowKeyForMeta(m *TableMeta) (btree.TreeKey, error) {
+	var key btree.TreeKey
+	if m.NextRowID == math.MaxUint64 {
 		return key, errors.New("row ID space exhausted")
 	}
 	updated := *m
-	updated.nextRowID++
+	updated.NextRowID++
 	if err := db.saveTable(updated); err != nil {
 		return key, err
 	}
-	m.nextRowID = updated.nextRowID
-	binary.BigEndian.PutUint64(key[:], m.nextRowID)
+	m.NextRowID = updated.NextRowID
+	binary.BigEndian.PutUint64(key[:], m.NextRowID)
 	return key, nil
 }
 
@@ -286,14 +294,14 @@ func (db *Database) availableName(name string) error {
 	return err
 }
 
-func addCatalogColumn(m *tableMeta, col access.ColumnSchema) error {
+func addCatalogColumn(m *TableMeta, col access.ColumnSchema) error {
 	if col.Name == "" {
 		return dberr.ErrSchemaMismatch
 	}
-	if !validColumnType(col.Type) {
+	if !codec.ValidColumnType(col.Type) {
 		return dberr.ErrTypeMismatch
 	}
-	if columnPosition(m.columns, col.Name) >= 0 {
+	if columnPosition(m.Columns, col.Name) >= 0 {
 		return dberr.ErrColumnAlreadyExist
 	}
 	if col.PrimaryKey {
@@ -310,12 +318,12 @@ func addCatalogColumn(m *tableMeta, col access.ColumnSchema) error {
 		}
 		col.Default = &value
 	}
-	if m.nextColumnID == math.MaxUint32 {
+	if m.NextColumnID == math.MaxUint32 {
 		return errors.New("column ID space exhausted")
 	}
-	m.nextColumnID++
-	col.ID = m.nextColumnID
-	m.columns = append(m.columns, col)
+	m.NextColumnID++
+	col.ID = m.NextColumnID
+	m.Columns = append(m.Columns, col)
 	return nil
 }
 
@@ -333,15 +341,15 @@ func (db *Database) CreateTable(spec *access.TableSchema) (*access.TableSchema, 
 	if err := db.availableName(spec.Name); err != nil {
 		return nil, err
 	}
-	var m tableMeta
-	m.name, m.version = spec.Name, 1
+	var m TableMeta
+	m.Name, m.Version = spec.Name, 1
 	var primary []access.ColumnID
 	for _, col := range spec.Columns {
 		if err := addCatalogColumn(&m, col); err != nil {
 			return nil, err
 		}
 		if col.PrimaryKey {
-			primary = append(primary, m.nextColumnID)
+			primary = append(primary, m.NextColumnID)
 		}
 	}
 	if len(primary) > 0 {
@@ -349,9 +357,9 @@ func (db *Database) CreateTable(spec *access.TableSchema) (*access.TableSchema, 
 			return nil, err
 		}
 	}
-	for i, col := range m.columns {
+	for i, col := range m.Columns {
 		if col.PrimaryKey && len(primary) == 1 {
-			m.columns[i].Unique = true
+			m.Columns[i].Unique = true
 		} else if col.Unique {
 			if err := prepareConstraintIndex(&m, "uq_"+spec.Name+"_"+col.Name, []access.ColumnID{col.ID}, false); err != nil {
 				return nil, err
@@ -367,37 +375,37 @@ func (db *Database) CreateTable(spec *access.TableSchema) (*access.TableSchema, 
 		return nil, err
 	}
 
-	id, firstIndexID, err := db.reserveCatalogIDs(true, len(m.indexes))
+	id, firstIndexID, err := db.reserveCatalogIDs(true, len(m.Indexes))
 	if err != nil {
 		return nil, err
 	}
-	m.id = id
-	for i := range m.indexes {
-		if err := db.buildIndex(id, firstIndexID+access.IndexID(i), &m.indexes[i], nil); err != nil {
+	m.ID = id
+	for i := range m.Indexes {
+		if err := db.buildIndex(id, firstIndexID+access.IndexID(i), &m.Indexes[i], nil); err != nil {
 			return nil, err
 		}
 	}
 	data := encodeValidatedTableMeta(m)
-	tree, err := CreateBTree(db.arena)
+	tree, err := btree.CreateBTree(db.arena)
 	if err != nil {
 		return nil, err
 	}
 	if err := db.directory.insert(id, tree.RootPageID()); err != nil {
 		return nil, err
 	}
-	if err := db.schemas.add(tableMetaKey(id), data); err != nil {
+	if err := db.schemas.AddRaw(tableMetaKey(id), data); err != nil {
 		return nil, err
 	}
-	return new(m.tableSchema()), nil
+	return new(m.TableSchema()), nil
 }
 
-func checkTableMetaSize(m tableMeta) error {
-	var w binaryWriter
-	if err := w.tableMeta(m); err != nil {
+func checkTableMetaSize(m TableMeta) error {
+	var w codec.BinaryWriter
+	if err := writeTableMeta(&w, m); err != nil {
 		return err
 	}
-	if w.size > leafCapacity-leafEntryOverhead {
-		return fmt.Errorf("schema record length %d exceeds maximum %d: %w", w.size, leafCapacity-leafEntryOverhead, os.ErrInvalid)
+	if w.Size > btree.MaxRowSize {
+		return fmt.Errorf("schema record length %d exceeds maximum %d: %w", w.Size, btree.MaxRowSize, os.ErrInvalid)
 	}
 	return nil
 }
@@ -406,7 +414,7 @@ func (db *Database) dropIndexTree(root, recordRoot physical.PageID) error {
 	if root == recordRoot || root == db.schemas.RootPageID() || root == db.directory.root.ID() {
 		return fmt.Errorf("index root aliases reserved page %d", root)
 	}
-	tree, err := openIndexTreeForEdit(db.arena, root)
+	tree, err := btree.OpenIndexTreeForEdit(db.arena, root)
 	if err != nil {
 		return err
 	}
@@ -415,7 +423,7 @@ func (db *Database) dropIndexTree(root, recordRoot physical.PageID) error {
 
 // DropTable 在同一批次释放记录树和索引树，移除目录映射和系统元数据
 func (db *Database) DropTable(id access.TableID) error {
-	m, err := db.table(id)
+	m, err := db.Table(id)
 	if err != nil {
 		return err
 	}
@@ -423,8 +431,8 @@ func (db *Database) DropTable(id access.TableID) error {
 	if err != nil {
 		return err
 	}
-	for _, index := range m.indexes {
-		if err := db.dropIndexTree(index.root, tree.RootPageID()); err != nil {
+	for _, index := range m.Indexes {
+		if err := db.dropIndexTree(index.Root, tree.RootPageID()); err != nil {
 			return err
 		}
 	}
@@ -439,11 +447,11 @@ func (db *Database) DropTable(id access.TableID) error {
 
 // AlterTable 更新表定义和版本，加删列时按原行键改写现有记录
 func (db *Database) AlterTable(id access.TableID, action access.AlterAction) (*access.TableSchema, error) {
-	m, err := db.table(id)
+	m, err := db.Table(id)
 	if err != nil {
 		return nil, err
 	}
-	if m.version == math.MaxUint64 {
+	if m.Version == math.MaxUint64 {
 		return nil, dberr.ErrSchemaConflict
 	}
 	switch a := action.(type) {
@@ -451,11 +459,11 @@ func (db *Database) AlterTable(id access.TableID, action access.AlterAction) (*a
 		if a == nil {
 			return nil, dberr.ErrUnsupportedOp
 		}
-		if m.name != a.NewName {
+		if m.Name != a.NewName {
 			if err := db.availableName(a.NewName); err != nil {
 				return nil, err
 			}
-			m.name = a.NewName
+			m.Name = a.NewName
 			if err := checkTableMetaSize(m); err != nil {
 				return nil, err
 			}
@@ -464,17 +472,17 @@ func (db *Database) AlterTable(id access.TableID, action access.AlterAction) (*a
 		if a == nil {
 			return nil, dberr.ErrUnsupportedOp
 		}
-		at := columnPosition(m.columns, a.ColumnName)
+		at := columnPosition(m.Columns, a.ColumnName)
 		if at < 0 {
 			return nil, dberr.ErrColumnNotFound
 		}
 		if a.NewName == "" {
 			return nil, dberr.ErrSchemaMismatch
 		}
-		if other := columnPosition(m.columns, a.NewName); other >= 0 && other != at {
+		if other := columnPosition(m.Columns, a.NewName); other >= 0 && other != at {
 			return nil, dberr.ErrColumnAlreadyExist
 		}
-		m.columns[at].Name = a.NewName
+		m.Columns[at].Name = a.NewName
 		if err := checkTableMetaSize(m); err != nil {
 			return nil, err
 		}
@@ -495,15 +503,15 @@ func (db *Database) AlterTable(id access.TableID, action access.AlterAction) (*a
 	default:
 		return nil, dberr.ErrUnsupportedOp
 	}
-	m.version++
+	m.Version++
 	if err := db.saveTable(m); err != nil {
 		return nil, err
 	}
-	return new(m.tableSchema()), nil
+	return new(m.TableSchema()), nil
 }
 
-func (db *Database) addTableColumn(m *tableMeta, col access.ColumnSchema) error {
-	before := m.tableSchema()
+func (db *Database) addTableColumn(m *TableMeta, col access.ColumnSchema) error {
+	before := m.TableSchema()
 	if err := addCatalogColumn(m, col); err != nil {
 		return err
 	}
@@ -513,7 +521,7 @@ func (db *Database) addTableColumn(m *tableMeta, col access.ColumnSchema) error 
 		return dberr.ErrIndexAlreadyExists
 	}
 	if col.PrimaryKey {
-		m.columns[len(m.columns)-1].Unique = true
+		m.Columns[len(m.Columns)-1].Unique = true
 	}
 	fill := datum.NullValue()
 	if col.Default != nil {
@@ -522,11 +530,11 @@ func (db *Database) addTableColumn(m *tableMeta, col access.ColumnSchema) error 
 	constrained := col.PrimaryKey || col.Unique
 	var backfill indexBackfill
 	if constrained {
-		name := "uq_" + m.name + "_" + col.Name
+		name := "uq_" + m.Name + "_" + col.Name
 		if col.PrimaryKey {
-			name = "pk_" + m.name
+			name = "pk_" + m.Name
 		}
-		if err := prepareConstraintIndex(m, name, []access.ColumnID{m.nextColumnID}, col.PrimaryKey); err != nil {
+		if err := prepareConstraintIndex(m, name, []access.ColumnID{m.NextColumnID}, col.PrimaryKey); err != nil {
 			return err
 		}
 		backfill = newIndexBackfill(true)
@@ -534,11 +542,11 @@ func (db *Database) addTableColumn(m *tableMeta, col access.ColumnSchema) error 
 	if err := checkTableMetaSize(*m); err != nil {
 		return err
 	}
-	tree, err := db.TableTree(m.id)
+	tree, err := db.TableTree(m.ID)
 	if err != nil {
 		return err
 	}
-	updates, err := prepareTableRows(tree, before, m.tableSchema(), func(key TreeKey, row datum.Row) (datum.Row, error) {
+	updates, err := prepareTableRows(tree, before, m.TableSchema(), func(key btree.TreeKey, row datum.Row) (datum.Row, error) {
 		if constrained {
 			if err := backfill.add([]datum.Value{fill}, key); err != nil {
 				return nil, err
@@ -554,34 +562,34 @@ func (db *Database) addTableColumn(m *tableMeta, col access.ColumnSchema) error 
 		if err != nil {
 			return err
 		}
-		if err := db.buildIndex(m.id, indexID, &m.indexes[len(m.indexes)-1], backfill.keys); err != nil {
+		if err := db.buildIndex(m.ID, indexID, &m.Indexes[len(m.Indexes)-1], backfill.keys); err != nil {
 			return err
 		}
 	}
 	return updateTableRows(tree, updates)
 }
 
-func (db *Database) dropTableColumn(m *tableMeta, name string) error {
-	at := columnPosition(m.columns, name)
+func (db *Database) dropTableColumn(m *TableMeta, name string) error {
+	at := columnPosition(m.Columns, name)
 	if at < 0 {
 		return dberr.ErrColumnNotFound
 	}
-	if len(m.columns) == 1 {
+	if len(m.Columns) == 1 {
 		return dberr.ErrSchemaMismatch
 	}
-	tree, err := db.TableTree(m.id)
+	tree, err := db.TableTree(m.ID)
 	if err != nil {
 		return err
 	}
-	before := m.tableSchema()
+	before := m.TableSchema()
 	id := before.Columns[at].ID
-	m.columns = slices.Delete(slices.Clone(before.Columns), at, at+1)
+	m.Columns = slices.Delete(slices.Clone(before.Columns), at, at+1)
 	if before.Columns[at].PrimaryKey {
-		for i := range m.columns {
-			m.columns[i].PrimaryKey = false
+		for i := range m.Columns {
+			m.Columns[i].PrimaryKey = false
 		}
 	}
-	updates, err := prepareTableRows(tree, before, m.tableSchema(), func(_ TreeKey, row datum.Row) (datum.Row, error) {
+	updates, err := prepareTableRows(tree, before, m.TableSchema(), func(_ btree.TreeKey, row datum.Row) (datum.Row, error) {
 		return slices.Delete(row, at, at+1), nil
 	})
 	if err != nil {
@@ -590,24 +598,24 @@ func (db *Database) dropTableColumn(m *tableMeta, name string) error {
 	if err := updateTableRows(tree, updates); err != nil {
 		return err
 	}
-	for i := len(m.indexes) - 1; i >= 0; i-- {
-		if slices.Contains(m.indexes[i].schema.ColumnIDs, id) {
-			if err := db.dropIndexTree(m.indexes[i].root, tree.RootPageID()); err != nil {
+	for i := len(m.Indexes) - 1; i >= 0; i-- {
+		if slices.Contains(m.Indexes[i].Schema.ColumnIDs, id) {
+			if err := db.dropIndexTree(m.Indexes[i].Root, tree.RootPageID()); err != nil {
 				return err
 			}
-			m.indexes = slices.Delete(m.indexes, i, i+1)
+			m.Indexes = slices.Delete(m.Indexes, i, i+1)
 		}
 	}
 	return nil
 }
 
-func prepareTableRows(tree *BTree, before, after access.TableSchema, change func(TreeKey, datum.Row) (datum.Row, error)) ([]Entry, error) {
-	var updates []Entry
+func prepareTableRows(tree *btree.BTree, before, after access.TableSchema, change func(btree.TreeKey, datum.Row) (datum.Row, error)) ([]btree.Entry, error) {
+	var updates []btree.Entry
 	for entry, err := range tree.Scan(nil, nil) {
 		if err != nil {
 			return nil, err
 		}
-		row, err := DecodeRow(before, entry.Row)
+		row, err := codec.DecodeRow(before, entry.Row)
 		if err != nil {
 			return nil, err
 		}
@@ -615,11 +623,11 @@ func prepareTableRows(tree *BTree, before, after access.TableSchema, change func
 		if err != nil {
 			return nil, err
 		}
-		entry.Row, err = EncodeRow(after, row)
+		entry.Row, err = codec.EncodeRow(after, row)
 		if err != nil {
 			return nil, err
 		}
-		if err := checkRowSize(entry.Row); err != nil {
+		if err := btree.CheckRowSize(entry.Row); err != nil {
 			return nil, err
 		}
 		updates = append(updates, entry)
@@ -627,9 +635,9 @@ func prepareTableRows(tree *BTree, before, after access.TableSchema, change func
 	return updates, nil
 }
 
-func updateTableRows(tree *BTree, updates []Entry) error {
+func updateTableRows(tree *btree.BTree, updates []btree.Entry) error {
 	for _, entry := range updates {
-		if err := tree.update(entry.Key, entry.Row); err != nil {
+		if err := tree.UpdateRaw(entry.Key, entry.Row); err != nil {
 			return err
 		}
 	}

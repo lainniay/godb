@@ -37,6 +37,8 @@ func (a *Arena) runWALFlusher() {
 		err := a.flushBatch(batch)
 		if err == nil {
 			a.releaseStagedPages(batch)
+		} else {
+			a.logWALFailure()
 		}
 		for _, req := range batch {
 			req.done <- err

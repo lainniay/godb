@@ -1,4 +1,4 @@
-package paged
+package catalog
 
 import (
 	"bytes"
@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lainniay/godb/internal/access"
+	"github.com/lainniay/godb/internal/access/paged/btree"
 	"github.com/lainniay/godb/internal/dberr"
 	"github.com/lainniay/godb/internal/physical"
 )
@@ -20,7 +21,7 @@ const (
 	catalogSlotSizeShift = 3
 	catalogLevels        = 2
 
-	pageSize            = 1 << pageSizeShift
+	pageSize            = btree.PageSize
 	catalogSlotSize     = 1 << catalogSlotSizeShift
 	catalogSlotsPerPage = pageSize / catalogSlotSize
 	catalogBitsPerLevel = pageSizeShift - catalogSlotSizeShift
@@ -63,7 +64,7 @@ func metaRoots(data []byte) (physical.PageID, physical.PageID, error) {
 	return dir, schemas, nil
 }
 
-func readMetaRoots(meta readPage) (physical.PageID, physical.PageID, error) {
+func readMetaRoots(meta btree.ReadPage) (physical.PageID, physical.PageID, error) {
 	data, err := meta.Read()
 	if err != nil {
 		return 0, 0, err
@@ -116,11 +117,11 @@ func (db *Database) reserveCatalogIDs(table bool, indexes int) (access.TableID, 
 
 // Database 将表目录、系统 Schema 树和数据树的修改纳入同一 Arena 批次
 type Database struct {
-	readDatabase
+	ReadDatabase
 	arena       *physical.Arena
 	meta        physical.Page
 	directory   tableDirectory
-	schemas     *BTree
+	schemas     *btree.BTree
 	snapshotMu  sync.Mutex
 	latestRoots atomic.Pointer[snapshotRoots]
 }
@@ -129,23 +130,35 @@ type snapshotRoots struct {
 	lsn        uint64
 	directory  physical.PageID
 	schemas    physical.PageID
-	schemaNode node
+	schemaNode btree.RootNode
 }
 
-type readDatabase struct {
-	pages     pageReader
+// ReadDatabase 提供基于单个页视图（快照或活动批次）的只读目录与元数据访问
+type ReadDatabase struct {
+	pages     btree.PageReader
 	directory *readTableDirectory
-	schemas   *readBTree
+	schemas   *btree.ReadBTree
 }
 
-type dbSnapshot struct {
-	readDatabase
+// Pages 返回该只读视图底层的页读取器
+func (db *ReadDatabase) Pages() btree.PageReader {
+	return db.pages
+}
+
+// Snapshot 绑定一个物理只读快照及其已校验的目录根视图
+type Snapshot struct {
+	ReadDatabase
 	snap *physical.Snapshot
 }
 
 // Create 以 4096 字节页新建数据库，返回时空目录和系统 Schema 树已提交
 func Create(path string) (*Database, error) {
-	arena, err := physical.Create(path, pageSize)
+	return CreateWithOptions(path, physical.Options{})
+}
+
+// CreateWithOptions 按指定物理选项以 4096 字节页新建数据库
+func CreateWithOptions(path string, opts physical.Options) (*Database, error) {
+	arena, err := physical.CreateWithOptions(path, pageSize, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +188,7 @@ func initializeDatabase(arena *physical.Arena) (*Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	schemas, err := CreateBTree(arena)
+	schemas, err := btree.CreateBTree(arena)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +203,12 @@ func initializeDatabase(arena *physical.Arena) (*Database, error) {
 
 // Open 校验 Arena 页大小和 Page 0，再打开表目录及系统 Schema 树
 func Open(path string) (*Database, error) {
-	arena, err := physical.Open(path)
+	return OpenWithOptions(path, physical.Options{})
+}
+
+// OpenWithOptions 按指定物理选项恢复并打开已有数据库
+func OpenWithOptions(path string, opts physical.Options) (*Database, error) {
+	arena, err := physical.OpenWithOptions(path, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +235,7 @@ func openDatabase(arena *physical.Arena) (*Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	schemas, err := OpenBTree(arena, schemaID)
+	schemas, err := btree.OpenBTree(arena, schemaID)
 	if err != nil {
 		return nil, err
 	}
@@ -228,22 +246,33 @@ func openDatabase(arena *physical.Arena) (*Database, error) {
 	return db, nil
 }
 
-func newDatabase(arena *physical.Arena, meta, dir physical.Page, schemas *BTree) *Database {
+func newDatabase(arena *physical.Arena, meta, dir physical.Page, schemas *btree.BTree) *Database {
 	db := &Database{
 		arena:     arena,
 		meta:      meta,
 		directory: newTableDirectory(arena, dir, schemas.RootPageID()),
 		schemas:   schemas,
 	}
-	db.readDatabase = readDatabase{
+	db.ReadDatabase = ReadDatabase{
 		pages:     db.directory.reader,
 		directory: &db.directory.readTableDirectory,
-		schemas:   &schemas.readBTree,
+		schemas:   &schemas.ReadBTree,
 	}
 	return db
 }
 
-func (db *Database) snapshot() (*dbSnapshot, error) {
+// Arena 返回底层物理页分配器，供同层 Store 打开表和索引树
+func (db *Database) Arena() *physical.Arena {
+	return db.arena
+}
+
+// ReadView 返回面向当前未提交批次的只读目录视图
+func (db *Database) ReadView() *ReadDatabase {
+	return &db.ReadDatabase
+}
+
+// Snapshot 捕获当前已持久化版本的独立只读数据库快照
+func (db *Database) Snapshot() (*Snapshot, error) {
 	snapshot, err := db.arena.Snapshot()
 	if err != nil {
 		return nil, err
@@ -252,17 +281,15 @@ func (db *Database) snapshot() (*dbSnapshot, error) {
 	if err != nil {
 		return nil, errors.Join(err, snapshot.Close())
 	}
-	return &dbSnapshot{
-		readDatabase: reader,
+	return &Snapshot{
+		ReadDatabase: reader,
 		snap:         snapshot,
 	}, nil
 }
 
-func (db *Database) snapshotReader(snapshot *physical.Snapshot) (readDatabase, error) {
-	var empty readDatabase
-	pages := snapshotPageReader{
-		snapshot: snapshot,
-	}
+func (db *Database) snapshotReader(snapshot *physical.Snapshot) (ReadDatabase, error) {
+	var empty ReadDatabase
+	pages := btree.NewSnapshotReader(snapshot)
 	lsn := snapshot.LSN()
 	roots := db.latestRoots.Load()
 	if roots == nil || roots.lsn != lsn {
@@ -293,8 +320,8 @@ func (db *Database) snapshotReader(snapshot *physical.Snapshot) (readDatabase, e
 	if err != nil {
 		return empty, err
 	}
-	if roots.schemaNode == nil {
-		roots.schemaNode, err = readPageNode(root, keyBounds{})
+	if roots.schemaNode.IsZero() {
+		roots.schemaNode, err = btree.ReadRootNode(root)
 		if err != nil {
 			return empty, err
 		}
@@ -302,34 +329,34 @@ func (db *Database) snapshotReader(snapshot *physical.Snapshot) (readDatabase, e
 			db.latestRoots.Store(roots)
 		}
 	}
-	return readDatabase{
+	return ReadDatabase{
 		pages: pages,
 		directory: &readTableDirectory{
 			reader:     pages,
 			rootPage:   dir,
 			schemaRoot: roots.schemas,
 		},
-		schemas: &readBTree{
-			reader:   pages,
-			rootPage: root,
-			rootNode: roots.schemaNode,
-		},
+		schemas: btree.NewReadBTree(pages, root, roots.schemaNode),
 	}, nil
 }
 
-func (db *Database) stagedLSN() uint64 {
+// StagedLSN 返回最近一次已入队 WAL 提交的逻辑序列号
+func (db *Database) StagedLSN() uint64 {
 	return db.arena.StagedLSN()
 }
 
-func (db *Database) commitAsync() (<-chan error, error) {
+// CommitAsync 将当前批次提交至 WAL Flusher 队列并返回异步完成通道
+func (db *Database) CommitAsync() (<-chan error, error) {
 	return db.arena.CommitAsync()
 }
 
-func (s *dbSnapshot) lsn() uint64 {
+// LSN 返回快照捕获时的已持久化提交序列号
+func (s *Snapshot) LSN() uint64 {
 	return s.snap.LSN()
 }
 
-func (s *dbSnapshot) close() error {
+// Close 归还底层物理快照的读者登记
+func (s *Snapshot) Close() error {
 	return s.snap.Close()
 }
 
@@ -350,22 +377,20 @@ func (db *Database) Close() error {
 
 type tableDirectory struct {
 	readTableDirectory
-	pages PageArena
+	pages btree.PageArena
 	root  physical.Page
 }
 
 type readTableDirectory struct {
-	reader     pageReader
-	rootPage   readPage
+	reader     btree.PageReader
+	rootPage   btree.ReadPage
 	schemaRoot physical.PageID
 }
 
-func newTableDirectory(arena PageArena, root physical.Page, schemaRoot physical.PageID) tableDirectory {
+func newTableDirectory(arena btree.PageArena, root physical.Page, schemaRoot physical.PageID) tableDirectory {
 	return tableDirectory{
 		readTableDirectory: readTableDirectory{
-			reader: arenaPageReader{
-				pages: arena,
-			},
+			reader:     btree.NewArenaReader(arena),
 			rootPage:   root,
 			schemaRoot: schemaRoot,
 		},
@@ -374,7 +399,7 @@ func newTableDirectory(arena PageArena, root physical.Page, schemaRoot physical.
 	}
 }
 
-type directoryPath[P readPage] struct {
+type directoryPath[P btree.ReadPage] struct {
 	level1     []byte
 	level2     []byte
 	level2Page P
@@ -452,7 +477,7 @@ func (d readTableDirectory) validateRoot() error {
 	return nil
 }
 
-func (d readTableDirectory) path(id access.TableID) (directoryPath[readPage], error) {
+func (d readTableDirectory) path(id access.TableID) (directoryPath[btree.ReadPage], error) {
 	return readDirectoryPath(d, d.rootPage, d.reader.Page, id)
 }
 
@@ -460,7 +485,7 @@ func (d tableDirectory) path(id access.TableID) (directoryPath[physical.Page], e
 	return readDirectoryPath(d.readTableDirectory, d.root, d.pages.Page, id)
 }
 
-func readDirectoryPath[P readPage](d readTableDirectory, root P, getPage func(physical.PageID) (P, error), id access.TableID) (directoryPath[P], error) {
+func readDirectoryPath[P btree.ReadPage](d readTableDirectory, root P, getPage func(physical.PageID) (P, error), id access.TableID) (directoryPath[P], error) {
 	var path directoryPath[P]
 	if id == 0 || id > maxTableID {
 		return path, fmt.Errorf("table ID %d outside directory range: %w", id, dberr.ErrTableNotFound)

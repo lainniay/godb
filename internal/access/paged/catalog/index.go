@@ -1,14 +1,16 @@
-package paged
+package catalog
 
 import (
 	"slices"
 
 	"github.com/lainniay/godb/internal/access"
+	"github.com/lainniay/godb/internal/access/paged/btree"
+	"github.com/lainniay/godb/internal/access/paged/codec"
 	"github.com/lainniay/godb/internal/datum"
 	"github.com/lainniay/godb/internal/dberr"
 )
 
-func prepareConstraintIndex(m *tableMeta, name string, cols []access.ColumnID, primary bool) error {
+func prepareConstraintIndex(m *TableMeta, name string, cols []access.ColumnID, primary bool) error {
 	_, err := prepareCatalogIndex(m, access.IndexSchema{
 		Name:      name,
 		ColumnIDs: cols,
@@ -20,12 +22,12 @@ func prepareConstraintIndex(m *tableMeta, name string, cols []access.ColumnID, p
 	return err
 }
 
-func prepareCatalogIndex(m *tableMeta, idx access.IndexSchema) ([]int, error) {
+func prepareCatalogIndex(m *TableMeta, idx access.IndexSchema) ([]int, error) {
 	if idx.Name == "" || len(idx.ColumnIDs) == 0 {
 		return nil, dberr.ErrSchemaMismatch
 	}
-	for _, existing := range m.indexes {
-		if existing.schema.Name == idx.Name || (existing.schema.Primary && idx.Primary) {
+	for _, existing := range m.Indexes {
+		if existing.Schema.Name == idx.Name || (existing.Schema.Primary && idx.Primary) {
 			return nil, dberr.ErrIndexAlreadyExists
 		}
 	}
@@ -34,7 +36,7 @@ func prepareCatalogIndex(m *tableMeta, idx access.IndexSchema) ([]int, error) {
 		if slices.Contains(idx.ColumnIDs[:i], id) {
 			return nil, dberr.ErrSchemaMismatch
 		}
-		pos := slices.IndexFunc(m.columns, func(col access.ColumnSchema) bool {
+		pos := slices.IndexFunc(m.Columns, func(col access.ColumnSchema) bool {
 			return col.ID == id
 		})
 		if pos < 0 {
@@ -49,14 +51,14 @@ func prepareCatalogIndex(m *tableMeta, idx access.IndexSchema) ([]int, error) {
 		OrderedScan:    true,
 		Unique:         idx.Primary || idx.Capabilities.Unique,
 	}
-	m.indexes = append(m.indexes, tableIndex{
-		schema: idx,
+	m.Indexes = append(m.Indexes, TableIndex{
+		Schema: idx,
 	})
 	return positions, nil
 }
 
 type indexBackfill struct {
-	keys []encodedIndexKey
+	keys []codec.EncodedIndexKey
 	seen map[string]struct{}
 }
 
@@ -68,13 +70,13 @@ func newIndexBackfill(unique bool) indexBackfill {
 	return backfill
 }
 
-func (b *indexBackfill) add(values []datum.Value, rowKey TreeKey) error {
-	key, err := encodeIndexKey(values, rowKey)
+func (b *indexBackfill) add(values []datum.Value, rowKey btree.TreeKey) error {
+	key, err := codec.EncodeIndexKey(values, rowKey)
 	if err != nil {
 		return err
 	}
-	if b.seen != nil && !hasNullIndexValue(values) {
-		prefix := string(key.prefix())
+	if b.seen != nil && !codec.HasNullIndexValue(values) {
+		prefix := string(key.Prefix())
 		if _, found := b.seen[prefix]; found {
 			return dberr.ErrDuplicateKey
 		}
@@ -84,18 +86,18 @@ func (b *indexBackfill) add(values []datum.Value, rowKey TreeKey) error {
 	return nil
 }
 
-func (db *Database) buildIndex(tableID access.TableID, id access.IndexID, idx *tableIndex, keys []encodedIndexKey) error {
-	tree, err := CreateIndexTree(db.arena)
+func (db *Database) buildIndex(tableID access.TableID, id access.IndexID, idx *TableIndex, keys []codec.EncodedIndexKey) error {
+	tree, err := btree.CreateIndexTree(db.arena)
 	if err != nil {
 		return err
 	}
 	for _, key := range keys {
-		if err := tree.add(key); err != nil {
+		if err := tree.AddRaw(key); err != nil {
 			return err
 		}
 	}
-	idx.schema.ID, idx.schema.TableID = id, tableID
-	idx.root = tree.RootPageID()
+	idx.Schema.ID, idx.Schema.TableID = id, tableID
+	idx.Root = tree.RootPageID()
 	return nil
 }
 
@@ -104,11 +106,11 @@ func (db *Database) CreateIndex(spec *access.IndexSchema) (*access.IndexSchema, 
 	if spec == nil {
 		return nil, dberr.ErrSchemaMismatch
 	}
-	m, err := db.table(spec.TableID)
+	m, err := db.Table(spec.TableID)
 	if err != nil {
 		return nil, err
 	}
-	before := m.tableSchema()
+	before := m.TableSchema()
 	positions, err := prepareCatalogIndex(&m, *spec)
 	if err != nil {
 		return nil, err
@@ -116,21 +118,21 @@ func (db *Database) CreateIndex(spec *access.IndexSchema) (*access.IndexSchema, 
 	if err := checkTableMetaSize(m); err != nil {
 		return nil, err
 	}
-	tree, err := db.TableTree(m.id)
+	tree, err := db.TableTree(m.ID)
 	if err != nil {
 		return nil, err
 	}
-	idx := &m.indexes[len(m.indexes)-1]
-	backfill := newIndexBackfill(idx.schema.Capabilities.Unique)
+	idx := &m.Indexes[len(m.Indexes)-1]
+	backfill := newIndexBackfill(idx.Schema.Capabilities.Unique)
 	for entry, err := range tree.Scan(nil, nil) {
 		if err != nil {
 			return nil, err
 		}
-		row, err := DecodeRow(before, entry.Row)
+		row, err := codec.DecodeRow(before, entry.Row)
 		if err != nil {
 			return nil, err
 		}
-		if err := backfill.add(indexValues(row, positions), entry.Key); err != nil {
+		if err := backfill.add(codec.IndexValues(row, positions), entry.Key); err != nil {
 			return nil, err
 		}
 	}
@@ -139,23 +141,23 @@ func (db *Database) CreateIndex(spec *access.IndexSchema) (*access.IndexSchema, 
 	if err != nil {
 		return nil, err
 	}
-	if err := db.buildIndex(m.id, id, idx, backfill.keys); err != nil {
+	if err := db.buildIndex(m.ID, id, idx, backfill.keys); err != nil {
 		return nil, err
 	}
 	if err := db.saveTable(m); err != nil {
 		return nil, err
 	}
-	return &idx.schema, nil
+	return &idx.Schema, nil
 }
 
 // DropIndex 释放索引页并移除表元数据中的对应定义
 func (db *Database) DropIndex(tableID access.TableID, indexID access.IndexID) error {
-	m, err := db.table(tableID)
+	m, err := db.Table(tableID)
 	if err != nil {
 		return err
 	}
-	position := slices.IndexFunc(m.indexes, func(idx tableIndex) bool {
-		return idx.schema.ID == indexID
+	position := slices.IndexFunc(m.Indexes, func(idx TableIndex) bool {
+		return idx.Schema.ID == indexID
 	})
 	if position < 0 {
 		return dberr.ErrIndexNotFound
@@ -164,9 +166,9 @@ func (db *Database) DropIndex(tableID access.TableID, indexID access.IndexID) er
 	if err != nil {
 		return err
 	}
-	if err := db.dropIndexTree(m.indexes[position].root, tree.RootPageID()); err != nil {
+	if err := db.dropIndexTree(m.Indexes[position].Root, tree.RootPageID()); err != nil {
 		return err
 	}
-	m.indexes = slices.Delete(m.indexes, position, position+1)
+	m.Indexes = slices.Delete(m.Indexes, position, position+1)
 	return db.saveTable(m)
 }

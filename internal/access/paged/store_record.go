@@ -6,19 +6,22 @@ import (
 	"slices"
 
 	"github.com/lainniay/godb/internal/access"
+	"github.com/lainniay/godb/internal/access/paged/btree"
+	"github.com/lainniay/godb/internal/access/paged/catalog"
+	"github.com/lainniay/godb/internal/access/paged/codec"
 	"github.com/lainniay/godb/internal/datum"
 	"github.com/lainniay/godb/internal/dberr"
 )
 
-func parseTreeKey(key access.RowKey) (TreeKey, bool) {
-	var empty TreeKey
-	if len(key) != rowKeySize {
+func parseTreeKey(key access.RowKey) (btree.TreeKey, bool) {
+	var empty btree.TreeKey
+	if len(key) != btree.RowKeySize {
 		return empty, false
 	}
-	return TreeKey(key), true
+	return btree.TreeKey(key), true
 }
 
-func rowKeyBytes(key TreeKey) access.RowKey {
+func rowKeyBytes(key btree.TreeKey) access.RowKey {
 	return key[:]
 }
 
@@ -33,17 +36,17 @@ func (s *Store) Scan(txn access.Txn, tableID access.TableID) (access.RecordItera
 		return nil, err
 	}
 	schema := access.TableSchema{
-		Columns: table.meta.columns,
+		Columns: table.meta.Columns,
 	}
 	writer, epoch := t.writer, t.writeEpoch
 	return newStoreCursor(t, func(yield func(access.RecordEntry, error) bool) {
 		if writer && t.writeEpoch != epoch {
-			tree.rootNode = nil
+			tree.InvalidateRootCache()
 		}
-		for entry, err := range tree.scan(nil, nil) {
+		for entry, err := range tree.ScanBorrowed(nil, nil) {
 			var record access.RecordEntry
 			if err == nil {
-				record.Row, err = DecodeRow(schema, entry.Row)
+				record.Row, err = codec.DecodeRow(schema, entry.Row)
 				record.Key = rowKeyBytes(entry.Key)
 			}
 			if !yield(record, err) || err != nil {
@@ -53,7 +56,7 @@ func (s *Store) Scan(txn access.Txn, tableID access.TableID) (access.RecordItera
 	}), nil
 }
 
-func (t *pagedTxn) readRecords(db *readDatabase, id access.TableID) (*txnTable, *readBTree, error) {
+func (t *pagedTxn) readRecords(db *catalog.ReadDatabase, id access.TableID) (*txnTable, *btree.ReadBTree, error) {
 	table, err := t.table(db, id)
 	if err != nil {
 		return nil, nil, err
@@ -62,9 +65,9 @@ func (t *pagedTxn) readRecords(db *readDatabase, id access.TableID) (*txnTable, 
 	return table, tree, err
 }
 
-func (t *pagedTxn) editRecords(id access.TableID) (*txnTable, *BTree, error) {
+func (t *pagedTxn) editRecords(id access.TableID) (*txnTable, *btree.BTree, error) {
 	db := t.store.db
-	table, err := t.table(&db.readDatabase, id)
+	table, err := t.table(db.ReadView(), id)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -72,12 +75,12 @@ func (t *pagedTxn) editRecords(id access.TableID) (*txnTable, *BTree, error) {
 	return table, tree, err
 }
 
-func readRecord(tree *readBTree, schema access.TableSchema, key TreeKey) (datum.Row, bool, error) {
-	data, found, err := tree.find(key)
+func readRecord(tree *btree.ReadBTree, schema access.TableSchema, key btree.TreeKey) (datum.Row, bool, error) {
+	data, found, err := tree.FindBorrowed(key)
 	if err != nil || !found {
 		return nil, false, err
 	}
-	row, err := DecodeRow(schema, data)
+	row, err := codec.DecodeRow(schema, data)
 	return row, err == nil, err
 }
 
@@ -96,7 +99,7 @@ func (s *Store) Get(txn access.Txn, tableID access.TableID, key access.RowKey) (
 		return nil, false, nil
 	}
 	return readRecord(tree, access.TableSchema{
-		Columns: table.meta.columns,
+		Columns: table.meta.Columns,
 	}, rowKey)
 }
 
@@ -111,28 +114,28 @@ func (s *Store) Insert(txn access.Txn, tableID access.TableID, row datum.Row) (a
 		return nil, err
 	}
 	schema := access.TableSchema{
-		Columns: table.meta.columns,
+		Columns: table.meta.Columns,
 	}
-	data, err := EncodeRow(schema, row)
+	data, err := codec.EncodeRow(schema, row)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkRowSize(data); err != nil {
+	if err := btree.CheckRowSize(data); err != nil {
 		return nil, err
 	}
 	changes, err := s.prepareIndexChanges(table, tree, nil, nil, row)
 	if err != nil {
 		return nil, err
 	}
-	key, err := s.db.allocateRowKey(&table.meta)
+	key, err := s.db.AllocateRowKeyForMeta(&table.meta)
 	if err != nil {
 		return nil, err
 	}
-	if err := tree.add(key, data); err != nil {
+	if err := tree.AddRaw(key, data); err != nil {
 		return nil, err
 	}
 	for _, change := range changes {
-		if err := change.tree.add(change.after.withRowKey(key)); err != nil {
+		if err := change.tree.AddRaw(change.after.WithRowKey(key)); err != nil {
 			return nil, err
 		}
 	}
@@ -154,35 +157,35 @@ func (s *Store) Update(txn access.Txn, tableID access.TableID, key access.RowKey
 		return dberr.ErrRowNotFound
 	}
 	schema := access.TableSchema{
-		Columns: table.meta.columns,
+		Columns: table.meta.Columns,
 	}
-	loc, err := tree.locateRecord(rowKey)
+	loc, err := tree.LocateRecord(rowKey)
 	if err != nil {
 		return err
 	}
-	old, err := DecodeRow(schema, loc.row())
+	old, err := codec.DecodeRow(schema, loc.Row())
 	if err != nil {
 		return err
 	}
-	data, err := EncodeRow(schema, row)
+	data, err := codec.EncodeRow(schema, row)
 	if err != nil {
 		return err
 	}
-	if err := checkRowSize(data); err != nil {
+	if err := btree.CheckRowSize(data); err != nil {
 		return err
 	}
 	changes, err := s.prepareIndexChanges(table, tree, &rowKey, old, row)
 	if err != nil {
 		return err
 	}
-	if err := tree.updateAt(loc, data); err != nil {
+	if err := tree.UpdateAt(loc, data); err != nil {
 		return err
 	}
 	for _, change := range changes {
 		if err := change.tree.Delete(change.before); err != nil {
 			return err
 		}
-		if err := change.tree.add(change.after.withRowKey(rowKey)); err != nil {
+		if err := change.tree.AddRaw(change.after.WithRowKey(rowKey)); err != nil {
 			return err
 		}
 	}
@@ -203,13 +206,13 @@ func (s *Store) Delete(txn access.Txn, tableID access.TableID, key access.RowKey
 	if !ok {
 		return dberr.ErrRowNotFound
 	}
-	loc, err := tree.locateRecord(rowKey)
+	loc, err := tree.LocateRecord(rowKey)
 	if err != nil {
 		return err
 	}
-	old, err := DecodeRow(access.TableSchema{
-		Columns: table.meta.columns,
-	}, loc.row())
+	old, err := codec.DecodeRow(access.TableSchema{
+		Columns: table.meta.Columns,
+	}, loc.Row())
 	if err != nil {
 		return err
 	}
@@ -217,7 +220,7 @@ func (s *Store) Delete(txn access.Txn, tableID access.TableID, key access.RowKey
 	if err != nil {
 		return err
 	}
-	if err := tree.deleteAt(loc); err != nil {
+	if err := tree.DeleteAt(loc); err != nil {
 		return err
 	}
 	for _, change := range changes {
@@ -229,32 +232,32 @@ func (s *Store) Delete(txn access.Txn, tableID access.TableID, key access.RowKey
 }
 
 type indexChange struct {
-	tree   *IndexTree
-	before encodedIndexKey
-	after  indexPrefix
+	tree   *btree.IndexTree
+	before codec.EncodedIndexKey
+	after  codec.IndexPrefix
 }
 
-func (s *Store) prepareIndexChanges(table *txnTable, records *BTree, key *TreeKey, before, after datum.Row) ([]indexChange, error) {
+func (s *Store) prepareIndexChanges(table *txnTable, records *btree.BTree, key *btree.TreeKey, before, after datum.Row) ([]indexChange, error) {
 	var changes []indexChange
 	for _, idx := range table.indexes {
-		if before != nil && after != nil && idx.columns.equal(before, after) {
+		if before != nil && after != nil && idx.columns.Equal(before, after) {
 			continue
 		}
 		var change indexChange
 		if before != nil {
-			change.before = idx.columns.prefix(before).withRowKey(*key)
+			change.before = idx.columns.Prefix(before).WithRowKey(*key)
 		}
 		if after != nil {
-			change.after = idx.columns.prefix(after)
-			if err := checkIndexKeyLength(len(change.after) + rowKeySize); err != nil {
+			change.after = idx.columns.Prefix(after)
+			if err := btree.CheckIndexKeyLength(len(change.after) + btree.RowKeySize); err != nil {
 				return nil, err
 			}
 		}
-		tree, err := openIndexTreeForEdit(s.db.arena, idx.root)
+		tree, err := btree.OpenIndexTreeForEdit(s.db.Arena(), idx.Root)
 		if err != nil {
 			return nil, err
 		}
-		if after != nil && idx.schema.Capabilities.Unique && !idx.columns.hasNull(after) {
+		if after != nil && idx.Schema.Capabilities.Unique && !idx.columns.HasNull(after) {
 			if err := requireUniqueIndexKey(tree, change.after, key); err != nil {
 				return nil, err
 			}
@@ -270,25 +273,25 @@ func (s *Store) prepareIndexChanges(table *txnTable, records *BTree, key *TreeKe
 	return changes, nil
 }
 
-func requireUniqueIndexKey(tree *IndexTree, prefix indexPrefix, self *TreeKey) error {
-	for raw, err := range tree.scan(prefix, prefixEnd(prefix)) {
+func requireUniqueIndexKey(tree *btree.IndexTree, prefix codec.IndexPrefix, self *btree.TreeKey) error {
+	for raw, err := range tree.ScanBorrowed(prefix, codec.PrefixEnd(prefix)) {
 		if err != nil {
 			return err
 		}
-		if len(raw) != len(prefix)+rowKeySize {
+		if len(raw) != len(prefix)+btree.RowKeySize {
 			return fmt.Errorf("invalid index key for unique lookup")
 		}
-		if self == nil || encodedIndexKey(raw).rowKey() != *self {
+		if self == nil || codec.EncodedIndexKey(raw).RowKey() != *self {
 			return dberr.ErrDuplicateKey
 		}
 	}
 	return nil
 }
 
-func (table *txnTable) checkUnindexedConstraints(tree *BTree, self *TreeKey, before, after datum.Row) error {
-	var checks []indexColumns
+func (table *txnTable) checkUnindexedConstraints(tree *btree.BTree, self *btree.TreeKey, before, after datum.Row) error {
+	var checks []codec.IndexColumns
 	for _, cols := range table.constraints {
-		if cols.hasNull(after) || before != nil && cols.equal(before, after) {
+		if cols.HasNull(after) || before != nil && cols.Equal(before, after) {
 			continue
 		}
 		checks = append(checks, cols)
@@ -297,21 +300,21 @@ func (table *txnTable) checkUnindexedConstraints(tree *BTree, self *TreeKey, bef
 		return nil
 	}
 	schema := access.TableSchema{
-		Columns: table.meta.columns,
+		Columns: table.meta.Columns,
 	}
-	for entry, err := range tree.scan(nil, nil) {
+	for entry, err := range tree.ScanBorrowed(nil, nil) {
 		if err != nil {
 			return err
 		}
 		if self != nil && entry.Key == *self {
 			continue
 		}
-		other, err := DecodeRow(schema, entry.Row)
+		other, err := codec.DecodeRow(schema, entry.Row)
 		if err != nil {
 			return err
 		}
 		for _, cols := range checks {
-			if cols.equal(other, after) {
+			if cols.Equal(other, after) {
 				return dberr.ErrDuplicateKey
 			}
 		}
@@ -330,7 +333,7 @@ func (s *Store) IndexScan(txn access.Txn, tableID access.TableID, indexID access
 		return nil, err
 	}
 	at := slices.IndexFunc(table.indexes, func(idx txnIndex) bool {
-		return idx.schema.ID == indexID
+		return idx.Schema.ID == indexID
 	})
 	if at < 0 {
 		return nil, dberr.ErrIndexNotFound
@@ -344,20 +347,20 @@ func (s *Store) IndexScan(txn access.Txn, tableID access.TableID, indexID access
 	if err := validateIndexBound(bounds.End, end, types); err != nil {
 		return nil, err
 	}
-	if hasNullIndexValue(start) || hasNullIndexValue(end) {
+	if codec.HasNullIndexValue(start) || codec.HasNullIndexValue(end) {
 		return newStoreCursor[access.IndexEntry](t, nil), nil
 	}
 	var lower, upper []byte
 	if !bounds.Start.IsUnbounded() {
-		lower = encodeIndexPrefix(start)
+		lower = codec.EncodeIndexPrefix(start)
 		if !bounds.Start.Inclusive() {
-			lower = prefixEnd(lower)
+			lower = codec.PrefixEnd(lower)
 		}
 	}
 	if !bounds.End.IsUnbounded() {
-		upper = encodeIndexPrefix(end)
+		upper = codec.EncodeIndexPrefix(end)
 		if bounds.End.Inclusive() {
-			upper = prefixEnd(upper)
+			upper = codec.PrefixEnd(upper)
 		}
 	}
 	if lower != nil && upper != nil && bytes.Compare(lower, upper) >= 0 {
@@ -368,22 +371,22 @@ func (s *Store) IndexScan(txn access.Txn, tableID access.TableID, indexID access
 		return nil, err
 	}
 	if lower != nil && upper == nil {
-		upper = []byte{indexNullTag}
+		upper = []byte{codec.IndexNullTag}
 	}
 	bounded := lower != nil || upper != nil
 	writer, epoch := t.writer, t.writeEpoch
 	return newStoreCursor(t, func(yield func(access.IndexEntry, error) bool) {
 		if writer && t.writeEpoch != epoch {
-			tree.rootNode = nil
+			tree.InvalidateRootCache()
 		}
-		for raw, err := range tree.scan(lower, upper) {
+		for raw, err := range tree.ScanBorrowed(lower, upper) {
 			var entry access.IndexEntry
 			if err == nil {
-				var key TreeKey
-				entry.IndexKey, key, err = decodeIndexKey(types, raw)
+				var key btree.TreeKey
+				entry.IndexKey, key, err = codec.DecodeIndexKey(types, raw)
 				entry.RowKey = rowKeyBytes(key)
 			}
-			if err == nil && bounded && hasNullIndexValue(entry.IndexKey) {
+			if err == nil && bounded && codec.HasNullIndexValue(entry.IndexKey) {
 				continue
 			}
 			if !yield(entry, err) || err != nil {

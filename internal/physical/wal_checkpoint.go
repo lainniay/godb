@@ -1,9 +1,11 @@
 package physical
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -85,7 +87,17 @@ func (a *Arena) snapshotCheckpoint(closing bool) (checkpointSnapshot, bool, erro
 	}, true, nil
 }
 
-func (a *Arena) checkpoint(closing bool) error {
+func (a *Arena) checkpoint(closing bool) (err error) {
+	defer func() {
+		if err != nil {
+			a.logWALFailure()
+			a.opts.Logger.LogAttrs(context.Background(), slog.LevelWarn, "checkpoint failed",
+				slog.String("path", a.path),
+				slog.Bool("closing", closing),
+				slog.Any("error", err),
+			)
+		}
+	}()
 	snap, needed, err := a.snapshotCheckpoint(closing)
 	if err != nil {
 		return err
@@ -103,9 +115,18 @@ func (a *Arena) checkpoint(closing bool) error {
 		a.wal.mu.Lock()
 		a.wal.super = snap.super
 		a.wal.mu.Unlock()
-		return a.removeCheckpointWAL()
+		err = a.removeCheckpointWAL()
+	} else {
+		err = a.rotateCheckpoint(snap)
 	}
-	return a.rotateCheckpoint(snap)
+	if err == nil {
+		a.opts.Logger.LogAttrs(context.Background(), slog.LevelInfo, "checkpoint completed",
+			slog.String("path", a.path),
+			slog.Bool("closing", closing),
+			slog.Uint64("checkpoint_lsn", snap.super.checkpointLSN),
+		)
+	}
+	return err
 }
 
 func (a *Arena) flushSnapshot(snap checkpointSnapshot) error {
@@ -337,44 +358,46 @@ func (a *Arena) removeCheckpointWAL() error {
 	return errors.Join(syncDirectory(filepath.Dir(a.path)), wal.Close())
 }
 
-func recoverWAL(file *os.File, path string, sb *superblock) (pageSet, error) {
+func recoverWAL(file *os.File, path string, sb *superblock) (pageSet, recoveryStats, error) {
+	var empty recoveryStats
 	walPath := path + "-wal"
 	wal, err := os.Open(walPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return readFreeList(file, *sb)
+		free, err := readFreeList(file, *sb)
+		return free, empty, err
 	}
 	if err != nil {
-		return nil, err
+		return nil, empty, err
 	}
 	defer wal.Close()
-	state, err := scanWAL(wal, *sb)
+	state, stats, err := scanWAL(wal, *sb)
 	if err != nil {
-		return nil, fmt.Errorf("recover WAL: %w", err)
+		return nil, empty, fmt.Errorf("recover WAL: %w", err)
 	}
 	if err := checkUnmodifiedPages(file, sb.pageSize, state); err != nil {
-		return nil, err
+		return nil, empty, err
 	}
 	next := *sb
 	next.pageCount, next.freeCount, next.checkpointLSN = state.pageCount, uint64(len(state.free)), state.lsn
 	next.generation++
 	if err := flushCheckpoint(file, next, state, wal); err != nil {
-		return nil, err
+		return nil, empty, err
 	}
 	next.generation++
 	if err := writeSuperblock(file, next); err != nil {
-		return nil, err
+		return nil, empty, err
 	}
 	if err := file.Sync(); err != nil {
-		return nil, err
+		return nil, empty, err
 	}
 	if err := os.Remove(walPath); err != nil {
-		return nil, err
+		return nil, empty, err
 	}
 	if err := syncDirectory(filepath.Dir(path)); err != nil {
-		return nil, err
+		return nil, empty, err
 	}
 	*sb = next
-	return state.free, nil
+	return state.free, stats, nil
 }
 
 func checkUnmodifiedPages(file *os.File, pageSize uint64, state walState) error {

@@ -1,8 +1,10 @@
 package physical
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"os"
@@ -15,7 +17,7 @@ import (
 	"github.com/lainniay/godb/internal/dberr"
 )
 
-// Options 配置缓存、组提交和自动 Checkpoint，零值使用默认配置
+// Options 配置缓存、组提交、自动 Checkpoint 和日志，零值使用默认配置
 type Options struct {
 	// BufferPoolPages 为缓存页数，0 使用 1024 页
 	BufferPoolPages int
@@ -35,6 +37,8 @@ type Options struct {
 	GroupCommitMaxBatch int
 	// GroupCommitDelay 为收到首笔提交后的合批等待时间，0 表示立即处理
 	GroupCommitDelay time.Duration
+	// Logger 记录存储生命周期事件，nil 丢弃日志
+	Logger *slog.Logger
 }
 
 // Stats 是 Arena 当前缓存和 WAL 的统计快照
@@ -110,7 +114,8 @@ type walStore struct {
 }
 
 type walFailure struct {
-	err error
+	err    error
+	logged atomic.Bool
 }
 
 type stagedState struct {
@@ -127,6 +132,8 @@ type pageSlot struct {
 	generation uint64
 	free       bool
 }
+
+var discardLogger = slog.New(slog.DiscardHandler)
 
 func normalizeOptions(opts Options) (Options, error) {
 	if opts.BufferPoolPages < 0 || opts.BufferPoolShards < 0 || opts.WALCheckpointBytes < 0 || opts.CheckpointInterval < 0 {
@@ -149,6 +156,9 @@ func normalizeOptions(opts Options) (Options, error) {
 	}
 	if opts.GroupCommitMaxBatch == 0 {
 		opts.GroupCommitMaxBatch = 64
+	}
+	if opts.Logger == nil {
+		opts.Logger = discardLogger
 	}
 	return opts, nil
 }
@@ -306,9 +316,17 @@ func OpenWithOptions(path string, opts Options) (*Arena, error) {
 	if err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
-	free, err := recoverWAL(file, resolved, &sb)
+	free, recovery, err := recoverWAL(file, resolved, &sb)
 	if err != nil {
 		return nil, errors.Join(err, file.Close())
+	}
+	if recovery.walFound {
+		opts.Logger.LogAttrs(context.Background(), slog.LevelInfo, "WAL recovered",
+			slog.String("path", resolved),
+			slog.Uint64("checkpoint_lsn", sb.checkpointLSN),
+			slog.Uint64("replayed_frames", recovery.replayedFrames),
+			slog.Int64("ignored_tail_bytes", recovery.ignoredTailBytes),
+		)
 	}
 	return newArena(file, resolved, sb, free, opts), nil
 }
@@ -539,6 +557,16 @@ func (w *walStore) markBroken(cause error) error {
 	return w.failure.Load().err
 }
 
+func (a *Arena) logWALFailure() {
+	// Flusher 和 Checkpointer 在释放 WAL 写锁后记录故障
+	if failure := a.wal.failure.Load(); failure != nil && failure.logged.CompareAndSwap(false, true) {
+		a.opts.Logger.LogAttrs(context.Background(), slog.LevelError, "WAL marked broken",
+			slog.String("path", a.path),
+			slog.Any("error", failure.err),
+		)
+	}
+}
+
 func (a *Arena) signalCheckpointLocked() {
 	if !a.opts.DisableAutoCheckpoint && a.wal.end >= a.opts.WALCheckpointBytes &&
 		a.wal.committed.lsn > a.wal.super.checkpointLSN {
@@ -568,7 +596,18 @@ func (a *Arena) Close() error {
 	}
 	a.beginClose()
 	a.mu.Unlock()
-	return a.finishClose()
+	err := a.finishClose()
+	if err != nil {
+		a.opts.Logger.LogAttrs(context.Background(), slog.LevelError, "arena close failed",
+			slog.String("path", a.path),
+			slog.Any("error", err),
+		)
+		return err
+	}
+	a.opts.Logger.LogAttrs(context.Background(), slog.LevelDebug, "arena closed",
+		slog.String("path", a.path),
+	)
+	return nil
 }
 
 func (a *Arena) beginClose() {

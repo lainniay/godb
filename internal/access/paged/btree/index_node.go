@@ -1,19 +1,22 @@
-package paged
+package btree
 
 import (
 	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 
 	"github.com/lainniay/godb/internal/physical"
 )
 
 const (
+	MaxIndexKeySize = 1000
+
 	indexLeafPageKind     = 3
 	indexInternalPageKind = 4
-	maxIndexKeySize       = 1000
+	maxIndexKeySize       = MaxIndexKeySize
 	indexKeyLengthSize    = 2
 	indexLeafCapacity     = pageSize - nodeHeaderSize - pageIDSize
 	indexInternalCapacity = pageSize - nodeHeaderSize - pageIDSize
@@ -299,8 +302,17 @@ func encodeIndexNode(n indexNode) []byte {
 	return page[:pageSize]
 }
 
-func readIndexNodeKey(body *binaryReader, prev indexKey) (indexKey, error) {
-	length, err := body.take(indexKeyLengthSize)
+func takeNodeBytes(body *[]byte, n int) ([]byte, error) {
+	if n < 0 || n > len(*body) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	chunk := (*body)[:n:n]
+	*body = (*body)[n:]
+	return chunk, nil
+}
+
+func readIndexNodeKey(body *[]byte, prev indexKey) (indexKey, error) {
+	length, err := takeNodeBytes(body, indexKeyLengthSize)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +320,7 @@ func readIndexNodeKey(body *binaryReader, prev indexKey) (indexKey, error) {
 	if size == 0 || size > maxIndexKeySize {
 		return nil, fmt.Errorf("invalid index key length %d", size)
 	}
-	key, err := body.take(size)
+	key, err := takeNodeBytes(body, size)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +337,7 @@ func decodeIndexNode(id physical.PageID, page []byte) (indexNode, error) {
 	flags := page[1]
 	count := int(binary.BigEndian.Uint16(page[2:]))
 	ref := physical.PageID(binary.BigEndian.Uint64(page[nodeHeaderSize:]))
-	body := binaryReader(page[nodeHeaderSize+pageIDSize:])
+	body := page[nodeHeaderSize+pageIDSize:]
 	var previous indexKey
 	switch page[0] {
 	case indexLeafPageKind:
@@ -368,11 +380,11 @@ func decodeIndexNode(id physical.PageID, page []byte) (indexNode, error) {
 			if err != nil {
 				return nil, err
 			}
-			child, err := body.uint64()
+			childBytes, err := takeNodeBytes(&body, pageIDSize)
 			if err != nil {
 				return nil, err
 			}
-			childID := physical.PageID(child)
+			childID := physical.PageID(binary.BigEndian.Uint64(childBytes))
 			if _, duplicate := seen[childID]; duplicate {
 				return nil, fmt.Errorf("invalid index child reference %d", childID)
 			}

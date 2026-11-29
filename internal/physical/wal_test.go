@@ -65,7 +65,7 @@ func TestWALFrameReplay(t *testing.T) {
 		0: []byte("0new"),
 		2: []byte("2n"),
 	})
-	replayed, err := scanWAL(file, superblock{
+	replayed, stats, err := scanWAL(file, superblock{
 		pageSize:      4,
 		pageCount:     2,
 		freeCount:     1,
@@ -74,6 +74,9 @@ func TestWALFrameReplay(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !stats.walFound || stats.replayedFrames != 3 || stats.ignoredTailBytes != 0 {
+		t.Fatalf("WAL recovery stats = %+v", stats)
 	}
 	if replayed.lsn != 3 || replayed.pageCount != 3 || replayed.end != end3 || len(replayed.free) != 0 {
 		t.Fatalf("WAL state = %+v", replayed)
@@ -163,12 +166,15 @@ func TestWALStopsAtTornTail(t *testing.T) {
 				pageSize:   4,
 				generation: 1,
 			}
-			replayed, err := scanWAL(file, sb)
+			replayed, stats, err := scanWAL(file, sb)
 			if err != nil || replayed.end != end1 || replayed.lsn != 1 || !reflect.DeepEqual(replayed.index, first) {
 				t.Fatalf("WAL state = %+v, %v, want first frame", replayed, err)
 			}
+			if stats.replayedFrames != 1 || stats.ignoredTailBytes <= 0 {
+				t.Fatalf("WAL recovery stats = %+v", stats)
+			}
 			sb.pageCount, sb.checkpointLSN = 1, 2
-			if _, err := scanWAL(file, sb); err == nil {
+			if _, _, err := scanWAL(file, sb); err == nil {
 				t.Fatal("accepted WAL with damage in checkpointed prefix")
 			}
 		})
@@ -228,7 +234,7 @@ func TestWALRejectsCorruptionBeforeTail(t *testing.T) {
 				0: []byte("two"),
 			})
 			flipWALByte(t, file, test.offset(end1, end2))
-			if _, err := scanWAL(file, superblock{
+			if _, _, err := scanWAL(file, superblock{
 				pageSize: 4,
 			}); err == nil {
 				t.Fatal("WAL accepted a damaged header or middle frame")
@@ -267,7 +273,7 @@ func TestWALRejectsMissingAllocationImage(t *testing.T) {
 			}
 			file := newWALTestFile(t, base.walBase)
 			appendTestWALFrame(t, file, base, test.next, test.removed, nil, nil)
-			if _, err := scanWAL(file, superblock{
+			if _, _, err := scanWAL(file, superblock{
 				pageSize:  4,
 				pageCount: base.pageCount,
 				freeCount: uint64(len(base.free)),
@@ -300,7 +306,7 @@ func TestWALRejectsFrameLengthThatHidesNextFrame(t *testing.T) {
 	if _, err := file.WriteAt(badLength[:], base.end); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := scanWAL(file, superblock{
+	if _, _, err := scanWAL(file, superblock{
 		pageSize: 4,
 	}); err == nil {
 		t.Fatal("accepted a corrupted frame length that hides a later valid frame")

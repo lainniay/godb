@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -391,7 +392,9 @@ func TestClosedArenaRecoversWithEitherSuperblock(t *testing.T) {
 }
 
 func TestCloseReportsBackgroundRotationFailure(t *testing.T) {
+	logger, records := captureArenaLogs()
 	a, path := checkpointArena(t, Options{
+		Logger:                logger,
 		DisableAutoCheckpoint: true,
 	})
 	page := allocPage(t, a)
@@ -420,6 +423,21 @@ func TestCloseReportsBackgroundRotationFailure(t *testing.T) {
 	var renameErr *os.LinkError
 	if !errors.Is(err, dberr.ErrCommitUncertain) || !errors.As(err, &renameErr) || renameErr.Op != "rename" {
 		t.Fatalf("Close lost the rotation error: %v", err)
+	}
+	walFailures, backgroundFailures := 0, 0
+	for len(records) != 0 {
+		record := <-records
+		attrs := recordAttrs(record)
+		switch {
+		case record.Message == "WAL marked broken" && record.Level == slog.LevelError:
+			walFailures++
+		case record.Message == "checkpoint failed" && record.Level == slog.LevelWarn &&
+			attrs["closing"].Equal(slog.BoolValue(false)):
+			backgroundFailures++
+		}
+	}
+	if walFailures != 1 || backgroundFailures != 1 {
+		t.Fatalf("logged %d WAL failures and %d background checkpoint failures", walFailures, backgroundFailures)
 	}
 	if _, err := os.Stat(walPath); err != nil {
 		t.Fatalf("original WAL unavailable for recovery: %v", err)

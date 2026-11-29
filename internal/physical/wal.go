@@ -34,6 +34,12 @@ type walState struct {
 	end   int64
 }
 
+type recoveryStats struct {
+	walFound         bool
+	replayedFrames   uint64
+	ignoredTailBytes int64
+}
+
 func writeWALHeader(file *os.File, pageSize uint64, base walBase) (int64, error) {
 	var prefix [walHeaderPrefix]byte
 	copy(prefix[:4], walMagic)
@@ -148,32 +154,39 @@ func appendWALFrame(file *os.File, pageSize uint64, current walState, pageCount 
 	return offsets, end, nil
 }
 
-func scanWAL(file *os.File, sb superblock) (walState, error) {
+func scanWAL(file *os.File, sb superblock) (walState, recoveryStats, error) {
+	var empty recoveryStats
 	info, err := file.Stat()
 	if err != nil {
-		return walState{}, err
+		return walState{}, empty, err
 	}
+	size := info.Size()
 	var checksumBuffer [32 * 1024]byte
-	state, err := readWALHeader(file, info.Size(), sb, checksumBuffer[:])
+	state, err := readWALHeader(file, size, sb, checksumBuffer[:])
 	if err != nil {
-		return walState{}, err
+		return walState{}, empty, err
 	}
-	for info.Size()-state.end >= walMinFrame {
-		next, err := scanWALFrame(file, info.Size(), sb.pageSize, &state, checksumBuffer[:])
+	baseLSN := state.lsn
+	for size-state.end >= walMinFrame {
+		next, err := scanWALFrame(file, size, sb.pageSize, &state, checksumBuffer[:])
 		if err != nil {
-			return walState{}, fmt.Errorf("WAL frame at %d: %w", state.end, err)
+			return walState{}, empty, fmt.Errorf("WAL frame at %d: %w", state.end, err)
 		}
 		if !next {
 			break
 		}
 		if state.lsn == sb.checkpointLSN && (state.pageCount != sb.pageCount || uint64(len(state.free)) != sb.freeCount) {
-			return walState{}, errors.New("WAL frame does not match checkpoint metadata")
+			return walState{}, empty, errors.New("WAL frame does not match checkpoint metadata")
 		}
 	}
 	if state.lsn < sb.checkpointLSN {
-		return walState{}, errors.New("WAL does not reach the checkpoint LSN")
+		return walState{}, empty, errors.New("WAL does not reach the checkpoint LSN")
 	}
-	return state, nil
+	return state, recoveryStats{
+		walFound:         true,
+		replayedFrames:   state.lsn - baseLSN,
+		ignoredTailBytes: size - state.end,
+	}, nil
 }
 
 func readWALHeader(file *os.File, fileSize int64, sb superblock, checksumBuffer []byte) (walState, error) {

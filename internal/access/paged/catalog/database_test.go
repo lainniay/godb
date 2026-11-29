@@ -1,4 +1,4 @@
-package paged
+package catalog
 
 import (
 	"encoding/binary"
@@ -194,8 +194,8 @@ func TestDatabaseSnapshotRejectsDamagedMeta(t *testing.T) {
 	if err := db.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if snap, err := db.snapshot(); err == nil {
-		snap.close()
+	if snap, err := db.Snapshot(); err == nil {
+		snap.Close()
 		t.Fatal("opened a snapshot with invalid meta")
 	}
 	if readers := db.arena.Stats().ActiveReaders; readers != 0 {
@@ -364,38 +364,46 @@ func TestSnapshotBindsCachedRootsToEachReader(t *testing.T) {
 	if err := db.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	first, err := db.snapshot()
+	first, err := db.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.close()
+	defer first.Close()
 	before := db.arena.Stats()
-	second, err := db.snapshot()
+	second, err := db.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer second.close()
+	defer second.Close()
 	after := db.arena.Stats()
 	if after.Hits+after.Misses != before.Hits+before.Misses {
 		t.Fatal("second reader re-read a validated page at the same LSN")
 	}
-	if err := first.close(); err != nil {
+	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.schemas.rootPage.Read(); err != nil {
+	rootPage, err := second.Pages().Page(second.schemas.RootPageID())
+	if err != nil {
+		t.Fatalf("second reader lost its schema root handle: %v", err)
+	}
+	if _, err := rootPage.Read(); err != nil {
 		t.Fatalf("second reader lost its schema root: %v", err)
 	}
-	if _, err := second.tableRoot(table.ID); err != nil {
+	if _, err := second.TableRoot(table.ID); err != nil {
 		t.Fatalf("second reader lost its table directory: %v", err)
 	}
-	if err := db.schemas.root.Write(nil); err != nil {
+	schemaPage, err := db.arena.Page(db.schemas.RootPageID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := schemaPage.Write(nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if snap, err := db.snapshot(); err == nil {
-		snap.close()
+	if snap, err := db.Snapshot(); err == nil {
+		snap.Close()
 		t.Fatal("reused a schema root from an older LSN")
 	}
 	if db.arena.Stats().ActiveReaders != 1 {

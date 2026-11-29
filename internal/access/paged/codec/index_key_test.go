@@ -1,14 +1,22 @@
-package paged
+package codec
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/lainniay/godb/internal/access/paged/btree"
 	"github.com/lainniay/godb/internal/datum"
 )
+
+func testTreeKey(id uint64) btree.TreeKey {
+	var key btree.TreeKey
+	binary.BigEndian.PutUint64(key[:], id)
+	return key
+}
 
 func TestIndexKeyOrderAndRoundTrip(t *testing.T) {
 	for _, test := range []struct {
@@ -44,11 +52,11 @@ func TestIndexKeyOrderAndRoundTrip(t *testing.T) {
 		},
 	} {
 		t.Run(test.typ.String(), func(t *testing.T) {
-			rowKey := treeKey(143)
+			rowKey := testTreeKey(143)
 			var prev []byte
 			for _, value := range test.values {
 				values := []datum.Value{value, datum.TextValue("x\x00y")}
-				key, err := encodeIndexKey(values, rowKey)
+				key, err := EncodeIndexKey(values, rowKey)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -56,8 +64,8 @@ func TestIndexKeyOrderAndRoundTrip(t *testing.T) {
 					t.Fatalf("keys out of order: %x >= %x", prev, key)
 				}
 				prev = key
-				decoded, row, err := decodeIndexKey([]datum.DataType{test.typ, datum.TypeText}, key)
-				if err != nil || row != rowKey || !bytes.Equal(encodeIndexPrefix(decoded), key[:len(key)-rowKeySize]) {
+				decoded, row, err := DecodeIndexKey([]datum.DataType{test.typ, datum.TypeText}, key)
+				if err != nil || row != rowKey || !bytes.Equal(EncodeIndexPrefix(decoded), key[:len(key)-btree.RowKeySize]) {
 					t.Fatalf("round trip: %v, %x, %v", decoded, row, err)
 				}
 				if value.Type == datum.TypeFloat && math.IsNaN(value.Float) && math.Float64bits(decoded[0].Float) != indexNaNBits {
@@ -78,14 +86,14 @@ func TestIndexKeyCanonicalFloatsAndRowOrder(t *testing.T) {
 	} {
 		a := []datum.Value{datum.FloatValue(pair[0])}
 		b := []datum.Value{datum.FloatValue(pair[1])}
-		if !bytes.Equal(encodeIndexPrefix(a), encodeIndexPrefix(b)) {
+		if !bytes.Equal(EncodeIndexPrefix(a), EncodeIndexPrefix(b)) {
 			t.Fatalf("encodings differ for %v and %v", pair[0], pair[1])
 		}
-		ka, err := encodeIndexKey(a, treeKey(255))
+		ka, err := EncodeIndexKey(a, testTreeKey(255))
 		if err != nil {
 			t.Fatal(err)
 		}
-		kb, err := encodeIndexKey(b, treeKey(256))
+		kb, err := EncodeIndexKey(b, testTreeKey(256))
 		if err != nil || bytes.Compare(ka, kb) >= 0 {
 			t.Fatalf("row suffix order: %x, %x, %v", ka, kb, err)
 		}
@@ -93,7 +101,7 @@ func TestIndexKeyCanonicalFloatsAndRowOrder(t *testing.T) {
 }
 
 func TestIndexKeyRejectsCorruptionAndOverflow(t *testing.T) {
-	var rowKey TreeKey
+	var rowKey btree.TreeKey
 	for _, test := range []struct {
 		typ datum.DataType
 		raw []byte
@@ -105,15 +113,15 @@ func TestIndexKeyRejectsCorruptionAndOverflow(t *testing.T) {
 		{datum.TypeText, []byte{1, 'a', 0}},
 		{datum.TypeText, []byte{2, 0}},
 	} {
-		if _, _, err := decodeIndexKey([]datum.DataType{test.typ}, append(test.raw, rowKey[:]...)); err == nil {
+		if _, _, err := DecodeIndexKey([]datum.DataType{test.typ}, append(test.raw, rowKey[:]...)); err == nil {
 			t.Fatalf("accepted malformed %v key %x", test.typ, test.raw)
 		}
 	}
-	width := maxIndexKeySize - rowKeySize - 3
-	if key, err := encodeIndexKey([]datum.Value{datum.TextValue(strings.Repeat("x", width))}, rowKey); err != nil || len(key) != maxIndexKeySize {
+	width := btree.MaxIndexKeySize - btree.RowKeySize - 3
+	if key, err := EncodeIndexKey([]datum.Value{datum.TextValue(strings.Repeat("x", width))}, rowKey); err != nil || len(key) != btree.MaxIndexKeySize {
 		t.Fatalf("maximum key length = %d, %v", len(key), err)
 	}
-	if _, err := encodeIndexKey([]datum.Value{datum.TextValue(strings.Repeat("x", width+1))}, rowKey); err == nil {
+	if _, err := EncodeIndexKey([]datum.Value{datum.TextValue(strings.Repeat("x", width+1))}, rowKey); err == nil {
 		t.Fatal("accepted oversized key")
 	}
 }

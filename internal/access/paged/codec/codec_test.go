@@ -1,19 +1,38 @@
-package paged
+package codec
 
 import (
 	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/lainniay/godb/internal/access"
+	"github.com/lainniay/godb/internal/access/paged/btree"
 	"github.com/lainniay/godb/internal/datum"
 	"github.com/lainniay/godb/internal/dberr"
 	"github.com/lainniay/godb/internal/physical"
 )
+
+func newTestBTree(t *testing.T) (string, *physical.Arena, *btree.BTree) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "codec.db")
+	arena, err := physical.Create(path, btree.PageSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = arena.Close()
+	})
+	tree, err := btree.CreateBTree(arena)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, arena, tree
+}
 
 func rowTestSchema(types ...datum.DataType) access.TableSchema {
 	schema := access.TableSchema{
@@ -107,7 +126,7 @@ func TestRowCodecRejectsInvalidValues(t *testing.T) {
 func TestRowCodecBTreeReopen(t *testing.T) {
 	path, arena, tree := newTestBTree(t)
 	root := tree.RootPageID()
-	key := treeKey(1)
+	key := testTreeKey(1)
 	schema := rowTestSchema(datum.TypeFloat, datum.TypeInt, datum.TypeText)
 	const nanBits = 0x7ff8000000004321
 	row := datum.Row{datum.FloatValue(math.Float64frombits(nanBits)), datum.IntValue(math.MinInt64), datum.NullValue()}
@@ -129,7 +148,7 @@ func TestRowCodecBTreeReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	tree, err = OpenBTree(reopened, root)
+	tree, err = btree.OpenBTree(reopened, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +242,7 @@ func TestSchemaCodecPersistence(t *testing.T) {
 	data := checkSchemaCodec(t, want, EncodeTableSchema, DecodeTableSchema)
 	path, arena, tree := newTestBTree(t)
 	root := tree.RootPageID()
-	var key TreeKey
+	var key btree.TreeKey
 	binary.BigEndian.PutUint64(key[:], uint64(want.ID))
 	if err := tree.Add(key, data); err != nil {
 		t.Fatal(err)
@@ -239,7 +258,7 @@ func TestSchemaCodecPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	tree, err = OpenBTree(reopened, root)
+	tree, err = btree.OpenBTree(reopened, root)
 	if err != nil {
 		t.Fatal(err)
 	}

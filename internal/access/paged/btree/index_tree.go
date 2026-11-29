@@ -1,4 +1,4 @@
-package paged
+package btree
 
 import (
 	"bytes"
@@ -14,14 +14,15 @@ import (
 
 // IndexTree 以固定根页保存变长索引键，页读写失败时调用方须回滚当前批次
 type IndexTree struct {
-	readIndexTree
+	ReadIndexTree
 	pages PageArena
 	root  physical.Page
 }
 
-type readIndexTree struct {
-	reader   pageReader
-	rootPage readPage
+// ReadIndexTree 在只读页视图上提供索引树范围扫描
+type ReadIndexTree struct {
+	reader   PageReader
+	rootPage ReadPage
 	rootNode indexNode
 }
 
@@ -31,7 +32,7 @@ type indexBounds struct {
 	strictLower bool
 }
 
-type indexTreeStep[P readPage] struct {
+type indexTreeStep[P ReadPage] struct {
 	page   P
 	branch *indexInternalNode
 	child  int
@@ -64,7 +65,7 @@ func CreateIndexTree(pages PageArena) (*IndexTree, error) {
 
 // OpenIndexTree 按持久化的根页号打开索引树
 func OpenIndexTree(pages PageArena, rootID physical.PageID) (*IndexTree, error) {
-	t, err := openIndexTreeForEdit(pages, rootID)
+	t, err := OpenIndexTreeForEdit(pages, rootID)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +73,8 @@ func OpenIndexTree(pages PageArena, rootID physical.PageID) (*IndexTree, error) 
 	return t, nil
 }
 
-func openIndexTreeForEdit(pages PageArena, rootID physical.PageID) (*IndexTree, error) {
+// OpenIndexTreeForEdit 打开可写索引树并保留已校验根节点供首次下降复用
+func OpenIndexTreeForEdit(pages PageArena, rootID physical.PageID) (*IndexTree, error) {
 	root, n, err := readIndexTreeNode(pages.Page, rootID, indexBounds{})
 	if err != nil {
 		return nil, err
@@ -84,7 +86,7 @@ func openIndexTreeForEdit(pages PageArena, rootID physical.PageID) (*IndexTree, 
 
 func newIndexTree(pages PageArena, root physical.Page) *IndexTree {
 	return &IndexTree{
-		readIndexTree: readIndexTree{
+		ReadIndexTree: ReadIndexTree{
 			reader: arenaPageReader{
 				pages: pages,
 			},
@@ -95,21 +97,27 @@ func newIndexTree(pages PageArena, root physical.Page) *IndexTree {
 	}
 }
 
-func openReadIndexTree(pages pageReader, rootID physical.PageID) (*readIndexTree, error) {
+// OpenReadIndexTree 在只读页视图上打开索引树并预校验根节点
+func OpenReadIndexTree(pages PageReader, rootID physical.PageID) (*ReadIndexTree, error) {
 	var bounds indexBounds
 	root, n, err := readIndexTreeNode(pages.Page, rootID, bounds)
 	if err != nil {
 		return nil, err
 	}
-	return &readIndexTree{
+	return &ReadIndexTree{
 		reader:   pages,
 		rootPage: root,
 		rootNode: n,
 	}, nil
 }
 
+// InvalidateRootCache 清除缓存的根节点，使后续扫描重新从页视图读取
+func (t *ReadIndexTree) InvalidateRootCache() {
+	t.rootNode = nil
+}
+
 // RootPageID 返回索引固定根页的页号
-func (t *readIndexTree) RootPageID() physical.PageID {
+func (t *ReadIndexTree) RootPageID() physical.PageID {
 	return t.rootPage.ID()
 }
 
@@ -117,7 +125,7 @@ func writeIndexNode(page physical.Page, n indexNode) error {
 	return page.Write(encodeIndexNode(n))
 }
 
-func readIndexTreeNode[P readPage](getPage func(physical.PageID) (P, error), id physical.PageID, bounds indexBounds) (P, indexNode, error) {
+func readIndexTreeNode[P ReadPage](getPage func(physical.PageID) (P, error), id physical.PageID, bounds indexBounds) (P, indexNode, error) {
 	page, err := getPage(id)
 	if err != nil {
 		return page, nil, err
@@ -126,7 +134,7 @@ func readIndexTreeNode[P readPage](getPage func(physical.PageID) (P, error), id 
 	return page, n, err
 }
 
-func readIndexNode(page readPage, bounds indexBounds) (indexNode, error) {
+func readIndexNode(page ReadPage, bounds indexBounds) (indexNode, error) {
 	data, err := page.Read()
 	if err != nil {
 		return nil, err
@@ -158,7 +166,7 @@ func readIndexNode(page readPage, bounds indexBounds) (indexNode, error) {
 	return n, nil
 }
 
-func (t *readIndexTree) locate(key []byte) (*indexLeafNode, error) {
+func (t *ReadIndexTree) locate(key []byte) (*indexLeafNode, error) {
 	_, leaf, err := locateIndex(t.rootPage, t.rootNode, t.reader.Page, key, nil)
 	return leaf, err
 }
@@ -171,7 +179,7 @@ func (t *IndexTree) locate(key []byte) ([]indexTreeStep[physical.Page], physical
 	return path, page, leaf, err
 }
 
-func locateIndex[P readPage](page P, n indexNode, getPage func(physical.PageID) (P, error), key []byte, path *[]indexTreeStep[P]) (P, *indexLeafNode, error) {
+func locateIndex[P ReadPage](page P, n indexNode, getPage func(physical.PageID) (P, error), key []byte, path *[]indexTreeStep[P]) (P, *indexLeafNode, error) {
 	var bounds indexBounds
 	var err error
 	if n == nil {
@@ -209,7 +217,8 @@ func locateIndex[P readPage](page P, n indexNode, getPage func(physical.PageID) 
 	}
 }
 
-func checkIndexKeyLength(size int) error {
+// CheckIndexKeyLength 校验完整索引键长度是否在单页节点支持范围内
+func CheckIndexKeyLength(size int) error {
 	if size == 0 || size > maxIndexKeySize {
 		return fmt.Errorf("index key length %d outside [1, %d]: %w", size, maxIndexKeySize, os.ErrInvalid)
 	}
@@ -218,13 +227,14 @@ func checkIndexKeyLength(size int) error {
 
 // Add 插入一个完整索引键，重复键返回 ErrDuplicateKey
 func (t *IndexTree) Add(key []byte) error {
-	if err := checkIndexKeyLength(len(key)); err != nil {
+	if err := CheckIndexKeyLength(len(key)); err != nil {
 		return err
 	}
-	return t.add(key)
+	return t.AddRaw(key)
 }
 
-func (t *IndexTree) add(key []byte) error {
+// AddRaw 插入调用方已校验长度的完整索引键
+func (t *IndexTree) AddRaw(key []byte) error {
 	path, page, leaf, err := t.locate(key)
 	if err != nil {
 		return err
@@ -430,8 +440,8 @@ func checkIndexSiblings(left, right indexNode, rightID physical.PageID) error {
 
 // Scan 按完整索引键升序遍历 [lower, upper)，nil 表示该端无界
 // 边界取调用时的值，扫描期间应保持页视图有效，并避免修改扫描中的可写树
-func (t *readIndexTree) Scan(lower, upper []byte) iter.Seq2[[]byte, error] {
-	entries := t.scan(bytes.Clone(lower), bytes.Clone(upper))
+func (t *ReadIndexTree) Scan(lower, upper []byte) iter.Seq2[[]byte, error] {
+	entries := t.ScanBorrowed(bytes.Clone(lower), bytes.Clone(upper))
 	return func(yield func([]byte, error) bool) {
 		for key, err := range entries {
 			if !yield(bytes.Clone(key), err) {
@@ -441,7 +451,8 @@ func (t *readIndexTree) Scan(lower, upper []byte) iter.Seq2[[]byte, error] {
 	}
 }
 
-func (t *readIndexTree) scan(start, end []byte) iter.Seq2[[]byte, error] {
+// ScanBorrowed 按升序返回借用自叶页缓冲的只读索引键切片，调用方须立即消费且不得修改
+func (t *ReadIndexTree) ScanBorrowed(start, end []byte) iter.Seq2[[]byte, error] {
 	return func(yield func([]byte, error) bool) {
 		if end != nil && bytes.Compare(start, end) >= 0 {
 			return
