@@ -61,7 +61,8 @@ Physical Layer
 3. **静态计划与运行时算子分离**
    * `SQL Interpreter` 产出静态不可变的 `Plan`；`Execution Layer` 每次执行时独立构造有状态的 `Operator` 树。
 4. **并发控制边界**
-   * 暂时不需要考虑并发，按单会话串行事务语义实现；并发控制归属在 `Execution Layer` 还是 `Access Layer` 尚未确定，各层接口先保持对串行与并发扩展均兼容的抽象。
+   * `godb serve` 为每个 TCP 连接分配一个独立会话，SQL Interpreter 和 Execution Layer 的调用在连接内串行。并发连接共享同一 Store，事务可见性和写冲突遵循该存储实现的契约。
+   * 正常停服时，服务停止接入并唤醒连接，等待会话回滚后关库。遇到内核 panic 或提交结果未知时，共享 Instance 唤醒服务端，触发连接限时发送 `FATAL 57P01`，其他会话跳过回滚。连接排空与关闭受损 Store 均有等待上限。
 
 ---
 
@@ -69,7 +70,9 @@ Physical Layer
 
 | 目录 | 职责 |
 | :--- | :--- |
-| `cmd/godb/` | 组装各层依赖，管理 CLI 会话、输入和结果输出 |
+| `cmd/godb/` | 组装各层依赖，管理 CLI 和 TCP 入口 |
+| `cmd/godb/internal/pgwire` | 实现 PostgreSQL v3 Simple Query 握手、消息和连接生命周期，将 SQL 交给 session |
+| `cmd/godb/internal/session` | 每个连接独享 Interpreter、TxnManager 和 Executor，通过共享 Instance 管理同一存储的健康状态与关闭 |
 | `internal/dberr/` | 跨层统一哨兵错误定义 |
 | `internal/datum/` | 纯标量值模型（`DataType`、`TriBool`、`Value`）与行模型（`Row`） |
 | `internal/interpreter/` | `SQL Interpreter` 与 `Optimizer` 接口定义 |

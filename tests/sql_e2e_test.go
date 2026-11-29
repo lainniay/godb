@@ -7,11 +7,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -252,4 +254,27 @@ func readSQLPrompt(t *testing.T, reader *bufio.Reader) (string, string) {
 			}
 		}
 	}
+}
+
+func TestSQLServeConcurrentTransactions(t *testing.T) {
+	addr, _ := startWireServer(t, filepath.Join(t.TempDir(), "snapshots.db"))
+	a, b := connectWire(t, addr), connectWire(t, addr)
+	check := func(conn net.Conn, sql, code, state string, values ...string) {
+		t.Helper()
+		got := queryWire(t, conn, sql)
+		if got.code != code || got.state != state || !slices.Equal(got.values, values) {
+			t.Fatalf("%s: got %+v, want SQLSTATE %q, ready %q, rows %q", sql, got, code, state, values)
+		}
+	}
+	const read = "SELECT amount FROM journal WHERE id = 1"
+	check(a, "CREATE TABLE journal (id INT PRIMARY KEY, amount INT); INSERT INTO journal VALUES (1, 10)", "", "I")
+	check(a, "BEGIN; UPDATE journal SET amount = 20 WHERE id = 1", "", "T")
+	check(b, read, "", "I", "10")
+	check(b, "BEGIN; "+read, "", "T", "10")
+	check(a, "COMMIT", "", "I")
+	check(b, read, "", "T", "10")
+	check(b, "UPDATE journal SET amount = 30 WHERE id = 1", "40001", "E")
+	check(b, read, "25P02", "E")
+	check(b, "ROLLBACK", "", "I")
+	check(b, read, "", "I", "20")
 }

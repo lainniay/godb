@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -241,5 +242,60 @@ func TestCLILogFileCannotReplaceDatabaseStorage(t *testing.T) {
 	err := run(context.Background(), []string{db, "-log-file", alias}, false, strings.NewReader(""), io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "overlaps database storage") {
 		t.Fatalf("log alias returned %v", err)
+	}
+}
+
+func TestServeFlags(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "serve.db")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-max-conns", "0"}, "-max-conns"},
+		{[]string{"-max-conns", "-1"}, "-max-conns"},
+		{[]string{"-listen="}, "-listen"},
+		{[]string{"-listen", "invalid-address"}, "missing port"},
+		{[]string{"-log-level", "verbose"}, "invalid log level"},
+		{[]string{"-log-file="}, "-log-file"},
+		{[]string{path, "-log-file", path}, "overlaps database storage"},
+		{[]string{"-log-file", path + "-wal", path}, "overlaps database storage"},
+		{[]string{path, "other.db"}, "unexpected argument"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			err := run(t.Context(), append([]string{"serve"}, tc.args...), false, nil, io.Discard, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	var help bytes.Buffer
+	if err := run(t.Context(), []string{"serve", path, "-h"}, false, nil, &help, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"godb serve [database]", "-listen", "127.0.0.1:5432", "-max-conns", "64", "-log-level", "-log-file"} {
+		if !strings.Contains(help.String(), want) {
+			t.Errorf("help missing %q: %s", want, &help)
+		}
+	}
+}
+
+func TestServeListenFailureLeavesDatabaseAbsent(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	for _, addr := range []string{"invalid-address", listener.Addr().String()} {
+		path := filepath.Join(t.TempDir(), "serve.db")
+		err := runServe(t.Context(), []string{path, "-listen", addr}, io.Discard, io.Discard)
+		var listenErr *net.OpError
+		if !errors.As(err, &listenErr) || listenErr.Op != "listen" {
+			t.Fatalf("address %q: expected listen failure, got %v", addr, err)
+		}
+		for _, file := range []string{path, path + "-wal"} {
+			if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("after listen failure stat(%q) = %v", file, err)
+			}
+		}
 	}
 }

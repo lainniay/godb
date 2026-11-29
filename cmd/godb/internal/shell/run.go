@@ -66,33 +66,9 @@ func parseConfig(args []string, terminal bool, help io.Writer) (cliConfig, error
 	timer := flags.Bool("timer", false, "report elapsed time")
 	logLevel := flags.String("log-level", "", "minimum log level (debug, info, warn, error)")
 	logFile := flags.String("log-file", "", "append logs to this file")
-	parse := func(args []string) error {
-		err := flags.Parse(args)
-		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(help, "Usage: godb [database] [options]")
-			fmt.Fprintln(help, "An omitted database or :memory: uses in-memory storage.")
-			flags.SetOutput(help)
-			flags.PrintDefaults()
-		}
-		return err
-	}
-	var config cliConfig
-	if err := parse(args); err != nil {
+	config, err := parseDatabaseFlags(flags, args, help, "Usage: godb [database] [options]")
+	if err != nil {
 		return config, err
-	}
-	if rest := flags.Args(); len(rest) != 0 {
-		config.path = rest[0]
-		if err := parse(rest[1:]); err != nil {
-			return config, err
-		}
-		if flags.NArg() != 0 {
-			return config, fmt.Errorf("unexpected argument %q", flags.Arg(0))
-		}
-	}
-
-	config.engine = enginePaged
-	if config.path == "" || config.path == ":memory:" {
-		config.engine = engineMemory
 	}
 	output, err := render.ParseMode(*mode)
 	if err != nil {
@@ -143,20 +119,59 @@ func parseConfig(args []string, terminal bool, help io.Writer) (cliConfig, error
 	config.logging = levelSet || config.logFile != ""
 	config.logLevel = slog.LevelInfo
 	if levelSet {
-		switch strings.ToLower(*logLevel) {
-		case "debug":
-			config.logLevel = slog.LevelDebug
-		case "info":
-			config.logLevel = slog.LevelInfo
-		case "warn":
-			config.logLevel = slog.LevelWarn
-		case "error":
-			config.logLevel = slog.LevelError
-		default:
-			return config, fmt.Errorf("invalid log level %q", *logLevel)
+		config.logLevel, err = parseLogLevel(*logLevel)
+		if err != nil {
+			return config, err
 		}
 	}
 	return config, nil
+}
+
+func parseDatabaseFlags(flags *flag.FlagSet, args []string, help io.Writer, usage string) (cliConfig, error) {
+	parse := func(args []string) error {
+		err := flags.Parse(args)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(help, usage)
+			fmt.Fprintln(help, "An omitted database or :memory: uses in-memory storage.")
+			flags.SetOutput(help)
+			flags.PrintDefaults()
+		}
+		return err
+	}
+	var config cliConfig
+	if err := parse(args); err != nil {
+		return config, err
+	}
+	if rest := flags.Args(); len(rest) != 0 {
+		config.path = rest[0]
+		if err := parse(rest[1:]); err != nil {
+			return config, err
+		}
+		if flags.NArg() != 0 {
+			return config, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+		}
+	}
+
+	config.engine = enginePaged
+	if config.path == "" || config.path == ":memory:" {
+		config.engine = engineMemory
+	}
+	return config, nil
+}
+
+func parseLogLevel(level string) (slog.Level, error) {
+	switch strings.ToLower(level) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("invalid log level %q", level)
+	}
 }
 
 func openLogger(config cliConfig, stderr io.Writer) (*slog.Logger, io.Closer, error) {
@@ -266,6 +281,9 @@ func openStore(config cliConfig, logger *slog.Logger) (access.DataAccess, sessio
 }
 
 func run(ctx context.Context, args []string, terminal bool, stdin io.Reader, stdout, stderr io.Writer) (err error) {
+	if len(args) > 0 && args[0] == "serve" {
+		return runServe(ctx, args[1:], stdout, stderr)
+	}
 	config, err := parseConfig(args, terminal, stdout)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil

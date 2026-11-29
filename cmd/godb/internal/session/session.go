@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
-	"time"
 
 	"github.com/lainniay/godb/internal/access"
 	"github.com/lainniay/godb/internal/dberr"
@@ -14,22 +13,6 @@ import (
 	"github.com/lainniay/godb/internal/interpreter"
 	"github.com/lainniay/godb/internal/physical"
 )
-
-// OutcomeKind 标识单条 SQL 语句的执行结果类别
-type OutcomeKind uint8
-
-const (
-	OutcomeQuery OutcomeKind = iota + 1
-	OutcomeMutation
-	OutcomeDDL
-	OutcomeTxnControl
-)
-
-// Outcome 承载强类型分型后的单条 SQL 执行结果
-type Outcome struct {
-	Kind   OutcomeKind
-	Result *execution.ExecResult
-}
 
 // StoreHooks 封装具体存储引擎在启动边缘注入的可选运维能力
 type StoreHooks struct {
@@ -43,31 +26,28 @@ var ErrBroken = errors.New("database instance is unusable; reopen the database")
 
 // Session 协调单会话的自动提交、显式事务生命周期与异常隔离
 type Session struct {
-	store     access.DataAccess
-	interp    interpreter.Interpreter
-	opt       interpreter.Optimizer
-	txnMgr    execution.TxnManager
-	exec      execution.Executor
-	hooks     StoreHooks
-	logger    *slog.Logger
-	activeTxn execution.TxnContext
-	broken    bool
+	instance     *Instance
+	ownsInstance bool
+	interp       interpreter.Interpreter
+	opt          interpreter.Optimizer
+	txnMgr       execution.TxnManager
+	exec         execution.Executor
+	activeTxn    execution.TxnContext
 }
 
 // New 构造会话并要求全部必备依赖在边界处已完成初始化
 func New(store access.DataAccess, interp interpreter.Interpreter, opt interpreter.Optimizer, txnMgr execution.TxnManager, exec execution.Executor, hooks StoreHooks, logger *slog.Logger) *Session {
-	if store == nil || interp == nil || txnMgr == nil || exec == nil || logger == nil {
+	instance := NewInstance(store, hooks, logger)
+	s := instance.NewSession(interp, opt, txnMgr, exec)
+	s.ownsInstance = true
+	return s
+}
+
+func (i *Instance) NewSession(interp interpreter.Interpreter, opt interpreter.Optimizer, txnMgr execution.TxnManager, exec execution.Executor) *Session {
+	if interp == nil || txnMgr == nil || exec == nil {
 		panic("missing required session dependency")
 	}
-	return &Session{
-		store:  store,
-		interp: interp,
-		opt:    opt,
-		txnMgr: txnMgr,
-		exec:   exec,
-		hooks:  hooks,
-		logger: logger,
-	}
+	return &Session{instance: i, interp: interp, opt: opt, txnMgr: txnMgr, exec: exec}
 }
 
 func (s *Session) ActiveTxn() execution.TxnContext {
@@ -75,81 +55,65 @@ func (s *Session) ActiveTxn() execution.TxnContext {
 }
 
 func (s *Session) Broken() bool {
-	return s.broken
+	return s.instance.Broken()
 }
 
 func (s *Session) Hooks() StoreHooks {
-	return s.hooks
+	return s.instance.hooks
 }
 
 // Request 在统一 panic 与 ErrCommitUncertain 隔离边界内执行数据库操作
 func (s *Session) Request(run func() error) (err error) {
-	if s.broken {
+	if s.Broken() {
 		return ErrBroken
 	}
-	defer func() {
-		if failure := recover(); failure != nil {
-			s.logger.Error("database request panicked", "panic", failure, "stack", string(debug.Stack()))
-			err = s.disable(fmt.Errorf("database request panicked: %v", failure))
-		}
-	}()
+	defer s.RecoverPanic(&err)
 	err = run()
-	if errors.Is(err, dberr.ErrCommitUncertain) && !s.broken {
+	if errors.Is(err, dberr.ErrCommitUncertain) {
 		return s.disable(err)
+	}
+	if s.Broken() {
+		return errors.Join(ErrBroken, err)
 	}
 	return err
 }
 
-func (s *Session) disable(cause error) error {
-	s.broken = true
-	s.activeTxn = nil
-	closeStore := s.hooks.Close
-	s.hooks.Close = nil
-	if closeStore == nil {
-		return errors.Join(cause, ErrBroken)
+// RecoverPanic 由会话入口直接 defer 调用，记录内核 panic 并返回实例熔断错误
+func (s *Session) RecoverPanic(err *error) {
+	if failure := recover(); failure != nil {
+		s.instance.logger.Error("database request panicked", "panic", failure, "stack", string(debug.Stack()))
+		*err = s.disable(fmt.Errorf("database request panicked: %v", failure))
 	}
+}
 
-	// 内核 panic 可能留下未释放的存储锁，异步限时关闭避免卡死
-	done := make(chan error, 1)
-	go func() {
-		var err error
-		defer func() {
-			if failure := recover(); failure != nil {
-				s.logger.Error("database close panicked", "panic", failure, "stack", string(debug.Stack()))
-				err = fmt.Errorf("database close panicked: %v", failure)
-			}
-			done <- err
-		}()
-		err = closeStore()
-	}()
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	select {
-	case err := <-done:
-		return errors.Join(cause, ErrBroken, err)
-	case <-timer.C:
-		return errors.Join(cause, ErrBroken, errors.New("database close timed out"))
+func (s *Session) disable(cause error) error {
+	s.activeTxn = nil
+	err := s.instance.Disable(cause)
+	if s.ownsInstance {
+		err = errors.Join(err, s.instance.Close())
 	}
+	return err
+}
+
+// Close 回滚本会话未结束的事务；实例熔断后直接丢弃事务句柄
+func (s *Session) Close() error {
+	txn := s.activeTxn
+	s.activeTxn = nil
+	if txn == nil || s.Broken() {
+		return nil
+	}
+	return s.Request(func() error {
+		return s.txnMgr.Rollback(txn)
+	})
 }
 
 // Shutdown 回滚未结束的显式事务并关闭底层存储实例
 func (s *Session) Shutdown() error {
-	if s.broken {
-		return nil
-	}
-	return s.Request(func() error {
-		var err error
-		if s.activeTxn != nil {
-			err = s.txnMgr.Rollback(s.activeTxn)
-			s.activeTxn = nil
-		}
-		if s.hooks.Close != nil {
-			closeStore := s.hooks.Close
-			s.hooks.Close = nil
-			err = errors.Join(err, closeStore())
-		}
+	err := s.Close()
+	if !s.ownsInstance || s.Broken() {
 		return err
-	})
+	}
+	return errors.Join(err, s.instance.Close())
 }
 
 // ExecuteSQL 在当前会话上下文中编译、优化并执行单条 SQL 语句
@@ -178,7 +142,7 @@ func (s *Session) execute(sql string) (Outcome, error) {
 	if control, ok := stmt.(*plan.TransactionControl); ok {
 		if control.Action == plan.TxnBegin {
 			s.activeTxn = txn
-			return Outcome{Kind: OutcomeTxnControl}, nil
+			return outcomeFor(control, nil), nil
 		}
 		err := fmt.Errorf("%s requires an active transaction", control.Action)
 		return Outcome{}, s.rollbackImplicit(txn, err)
@@ -186,6 +150,9 @@ func (s *Session) execute(sql string) (Outcome, error) {
 
 	out, err := s.executePlan(txn, view, stmt.(plan.Plan))
 	if err == nil {
+		if s.Broken() {
+			return Outcome{}, ErrBroken
+		}
 		err = s.txnMgr.Commit(txn)
 	}
 	if err != nil {
@@ -195,7 +162,7 @@ func (s *Session) execute(sql string) (Outcome, error) {
 }
 
 func (s *Session) rollbackImplicit(txn execution.TxnContext, err error) error {
-	if errors.Is(err, dberr.ErrCommitUncertain) {
+	if s.Broken() || errors.Is(err, dberr.ErrCommitUncertain) {
 		return err
 	}
 	switch txn.State() {
@@ -226,6 +193,9 @@ func (s *Session) executeExplicit(sql string) (Outcome, error) {
 	case plan.TxnBegin:
 		return Outcome{}, errors.New("transaction already active")
 	case plan.TxnCommit, plan.TxnRollback:
+		if s.Broken() {
+			return Outcome{}, ErrBroken
+		}
 		_, err = s.exec.Execute(txn, control)
 		if !errors.Is(err, dberr.ErrCommitUncertain) {
 			switch txn.State() {
@@ -236,7 +206,7 @@ func (s *Session) executeExplicit(sql string) (Outcome, error) {
 		if err != nil {
 			return Outcome{}, err
 		}
-		return Outcome{Kind: OutcomeTxnControl}, nil
+		return outcomeFor(control, nil), nil
 	default:
 		panic("invalid transaction action")
 	}
@@ -247,22 +217,11 @@ func (s *Session) executePlan(txn execution.TxnContext, view access.CatalogView,
 	if err != nil {
 		return Outcome{}, err
 	}
-	var kind OutcomeKind
-	switch p.(type) {
-	case plan.QueryPlan:
-		kind = OutcomeQuery
-	case plan.MutationPlan:
-		kind = OutcomeMutation
-	case plan.DDLPlan:
-		kind = OutcomeDDL
-	default:
-		panic("invalid plan kind")
-	}
 	result, err := s.exec.Execute(txn, p)
 	if err != nil {
 		return Outcome{}, err
 	}
-	return Outcome{Kind: kind, Result: result}, nil
+	return outcomeFor(p, result), nil
 }
 
 func (s *Session) optimize(p plan.Plan, view access.CatalogView) (plan.Plan, error) {
@@ -314,17 +273,17 @@ func (s *Session) WithCatalog(use func(access.CatalogView) error) error {
 			}
 			return use(s.activeTxn.CatalogView())
 		}
-		txn, err := s.store.Begin()
+		txn, err := s.instance.store.Begin()
 		if err != nil {
 			return err
 		}
 		err = use(TxnCatalog{
-			Store: s.store,
+			Store: s.instance.store,
 			Txn:   txn,
 		})
-		if errors.Is(err, dberr.ErrCommitUncertain) {
+		if s.Broken() || errors.Is(err, dberr.ErrCommitUncertain) {
 			return err
 		}
-		return errors.Join(err, s.store.Rollback(txn))
+		return errors.Join(err, s.instance.store.Rollback(txn))
 	})
 }
