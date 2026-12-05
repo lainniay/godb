@@ -17,7 +17,7 @@ import (
 	accessmvp "github.com/lainniay/godb/internal/access/mvp"
 	"github.com/lainniay/godb/internal/access/paged"
 	"github.com/lainniay/godb/internal/execution"
-	interpmvp "github.com/lainniay/godb/internal/interpreter/mvp"
+	"github.com/lainniay/godb/internal/interpreter"
 	"github.com/lainniay/godb/internal/physical"
 )
 
@@ -307,7 +307,7 @@ func run(ctx context.Context, args []string, terminal bool, stdin io.Reader, std
 	if err != nil {
 		return err
 	}
-	interp := interpmvp.NewInterpreter()
+	interp := interpreter.NewInterpreter()
 	txnMgr := execution.NewTxnManager(store)
 	exec := execution.NewExecutor(store, txnMgr)
 	sess := session.New(store, interp, nil, txnMgr, exec, hooks, logger.With("component", "session"))
