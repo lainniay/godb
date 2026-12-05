@@ -10,7 +10,7 @@ import (
 	"github.com/lainniay/godb/cmd/godb/internal/pgwire"
 	"github.com/lainniay/godb/cmd/godb/internal/session"
 	"github.com/lainniay/godb/internal/execution"
-	interpmvp "github.com/lainniay/godb/internal/interpreter/mvp"
+	"github.com/lainniay/godb/internal/interpreter"
 )
 
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
@@ -75,7 +75,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (err
 		Logger:   logger,
 		NewSession: func() *session.Session {
 			manager := execution.NewTxnManager(store)
-			return instance.NewSession(interpmvp.NewInterpreter(), nil, manager, execution.NewExecutor(store, manager))
+			return instance.NewSession(interpreter.NewInterpreter(), nil, manager, execution.NewExecutor(store, manager))
 		},
 	}
 	return server.Serve(ctx, listener)
