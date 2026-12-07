@@ -15,7 +15,6 @@ type boundColumn struct {
 	dataType  datum.DataType
 }
 
-// resolveTable 通过活动事务的只读目录绑定表名
 func resolveTable(catalog access.CatalogView, name string) (*access.TableSchema, error) {
 	if catalog == nil {
 		return nil, fmt.Errorf("statement requires a catalog: %w", dberr.ErrUnsupportedOp)
@@ -27,7 +26,6 @@ func resolveTable(catalog access.CatalogView, name string) (*access.TableSchema,
 	return table, nil
 }
 
-// tableColumns 建立表或别名对应的列绑定作用域
 func tableColumns(table *access.TableSchema, qualifier string) []boundColumn {
 	columns := make([]boundColumn, len(table.Columns))
 	for i, column := range table.Columns {
@@ -36,7 +34,6 @@ func tableColumns(table *access.TableSchema, qualifier string) []boundColumn {
 	return columns
 }
 
-// bindColumn 将可选限定名解析为唯一的输入列下标
 func bindColumn(column *columnSyntax, scope []boundColumn) (*plan.ColumnRefExpr, error) {
 	index := -1
 	for i, existing := range scope {
@@ -53,7 +50,6 @@ func bindColumn(column *columnSyntax, scope []boundColumn) (*plan.ColumnRefExpr,
 	return &plan.ColumnRefExpr{ColIndex: index, Type: scope[index].dataType}, nil
 }
 
-// requireBoolean 校验筛选和连接条件允许布尔值或 SQL NULL
 func requireBoolean(expr plan.ScalarExpr) error {
 	if expr.ResultType() != datum.TypeBool && expr.ResultType() != datum.TypeNull {
 		return fmt.Errorf("predicate must be BOOL, got %s: %w", expr.ResultType(), dberr.ErrTypeMismatch)

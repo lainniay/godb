@@ -6,7 +6,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// pushFilter 在不跨越潜在求值错误和外连接补空边界时下推过滤条件
 func pushFilter(filter *plan.FilterPlan, catalog access.CatalogView) (plan.QueryPlan, bool, error) {
 	if !safeScalar(filter.Predicate) {
 		return filter, false, nil
@@ -30,7 +29,7 @@ func pushFilter(filter *plan.FilterPlan, catalog access.CatalogView) (plan.Query
 		copy.Input = child
 		return &copy, true, nil
 	case *plan.JoinPlan:
-		if !safeScalar(input.Condition) {
+		if input.Condition != nil && !safeScalar(input.Condition) {
 			return filter, false, nil
 		}
 		leftWidth := len(input.Left.OutputSchema().Columns)
@@ -83,7 +82,6 @@ func pushFilter(filter *plan.FilterPlan, catalog access.CatalogView) (plan.Query
 	}
 }
 
-// conjuncts 按原有顺序展开 AND 而不拆解 OR
 func conjuncts(expr plan.ScalarExpr) []plan.ScalarExpr {
 	if binary, ok := expr.(*plan.BinaryExpr); ok && binary.Op == plan.BinaryAnd {
 		return append(conjuncts(binary.Left), conjuncts(binary.Right)...)
@@ -91,7 +89,6 @@ func conjuncts(expr plan.ScalarExpr) []plan.ScalarExpr {
 	return []plan.ScalarExpr{expr}
 }
 
-// combineConjuncts 保持条件顺序重建类型为 BOOL 的合取表达式
 func combineConjuncts(terms []plan.ScalarExpr) plan.ScalarExpr {
 	result := terms[0]
 	for _, term := range terms[1:] {
@@ -100,7 +97,6 @@ func combineConjuncts(terms []plan.ScalarExpr) plan.ScalarExpr {
 	return result
 }
 
-// expressionSides 标识表达式引用左侧、右侧或两侧的输入列
 func expressionSides(expr plan.ScalarExpr, leftWidth int) int {
 	switch expr := expr.(type) {
 	case *plan.ColumnRefExpr:
@@ -122,7 +118,6 @@ func expressionSides(expr plan.ScalarExpr, leftWidth int) int {
 	}
 }
 
-// replaceColumns 复制表达式并用投影或连接侧映射替换列引用
 func replaceColumns(expr plan.ScalarExpr, mapping []plan.ScalarExpr) (plan.ScalarExpr, bool) {
 	switch expr := expr.(type) {
 	case *plan.ColumnRefExpr:

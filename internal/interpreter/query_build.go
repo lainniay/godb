@@ -8,7 +8,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// buildSelect 依次组合聚合、HAVING、排序、投影和分页并保留正确列下标
 func buildSelect(query *selectQuery) (plan.QueryPlan, error) {
 	items, err := expandSelectItems(query.items, query.scope)
 	if err != nil {
@@ -94,7 +93,6 @@ func buildSelect(query *selectQuery) (plan.QueryPlan, error) {
 	return input, nil
 }
 
-// expandSelectItems 按作用域顺序展开全表或限定表的通配符
 func expandSelectItems(items []selectItem, scope []boundColumn) ([]selectItem, error) {
 	var expanded []selectItem
 	for _, item := range items {
@@ -119,7 +117,6 @@ func expandSelectItems(items []selectItem, scope []boundColumn) ([]selectItem, e
 	return expanded, nil
 }
 
-// identityProjection 判断投影是否完整保留聚合输出及其列顺序
 func identityProjection(exprs []plan.ScalarExpr, width int) bool {
 	if len(exprs) != width {
 		return false
@@ -133,7 +130,6 @@ func identityProjection(exprs []plan.ScalarExpr, width int) bool {
 	return true
 }
 
-// resolveOrderAlias 优先将 ORDER BY 的单独名称解析为唯一的投影别名
 func resolveOrderAlias(node syntaxExpr, items []selectItem) (syntaxExpr, error) {
 	resolved, err := resolveOrdinal(node, items)
 	if err != nil {
@@ -161,7 +157,6 @@ func resolveOrderAlias(node syntaxExpr, items []selectItem) (syntaxExpr, error) 
 	return node, nil
 }
 
-// resolveOrdinal 将分组或排序中的整数位置绑定为对应的投影表达式
 func resolveOrdinal(node syntaxExpr, items []selectItem) (syntaxExpr, error) {
 	literal, ok := node.(*literalSyntax)
 	if !ok || literal.value.Type != datum.TypeInt {
@@ -174,7 +169,6 @@ func resolveOrdinal(node syntaxExpr, items []selectItem) (syntaxExpr, error) {
 	return items[position-1].expr, nil
 }
 
-// expressionName 为没有显式别名的输出表达式提供名称
 func expressionName(node syntaxExpr) string {
 	switch node := node.(type) {
 	case *columnSyntax:

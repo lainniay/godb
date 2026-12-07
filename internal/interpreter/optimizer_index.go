@@ -16,7 +16,6 @@ type indexConstraint struct {
 	value  datum.Value
 }
 
-// indexedInput 优先选择完整等值索引键，再选择单列范围交集并保留原过滤器
 func indexedInput(scan *plan.SeqScanPlan, predicate plan.ScalarExpr, catalog access.CatalogView) (plan.QueryPlan, error) {
 	table, err := catalog.GetTableByID(scan.TableID)
 	if err != nil {
@@ -41,7 +40,6 @@ func indexedInput(scan *plan.SeqScanPlan, predicate plan.ScalarExpr, catalog acc
 	return scan, nil
 }
 
-// collectIndexConstraints 仅提取合取中的必要条件，避免把 OR 错当成可缩小扫描的条件
 func collectIndexConstraints(expr plan.ScalarExpr) []indexConstraint {
 	binary, ok := expr.(*plan.BinaryExpr)
 	if !ok {

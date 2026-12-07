@@ -9,7 +9,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// parseAlterTable 绑定表结构变更并生成加列、删列或改名动作
 func parseAlterTable(l *lexer, catalog access.CatalogView) (*plan.AlterTablePlan, error) {
 
 	_, err := expectToken(l, tokenTable)

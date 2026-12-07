@@ -10,7 +10,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// TestOptimizerConstantFolding 验证常量折叠遵循算术优先级和三值逻辑
 func TestOptimizerConstantFolding(t *testing.T) {
 	f := newOptimizerFixture(t)
 	p := f.compile(t, "SELECT 1 + 2 * 3 AS n, NULL AND FALSE AS b, NOT NULL AS c FROM samples")
@@ -32,7 +31,6 @@ func TestOptimizerConstantFolding(t *testing.T) {
 	}
 }
 
-// TestOptimizerStructuralRules 验证恒真过滤和保持输出结构的恒等投影可被移除
 func TestOptimizerStructuralRules(t *testing.T) {
 	f := newOptimizerFixture(t)
 	p := f.optimize(t, f.compile(t, "SELECT * FROM samples WHERE 1 = 1"))
@@ -45,7 +43,6 @@ func TestOptimizerStructuralRules(t *testing.T) {
 	}
 }
 
-// TestOptimizerLimitAndSortRules 验证安全分页合并及排序键去重
 func TestOptimizerLimitAndSortRules(t *testing.T) {
 	f := newOptimizerFixture(t)
 	input := f.compile(t, "SELECT id FROM samples ORDER BY age, age DESC, id").(plan.QueryPlan)
@@ -64,7 +61,6 @@ func TestOptimizerLimitAndSortRules(t *testing.T) {
 	}
 }
 
-// TestOptimizerJoinPushdown 验证内连接下推和左连接右侧 NULL 保留规则
 func TestOptimizerJoinPushdown(t *testing.T) {
 	f := newOptimizerFixture(t, "CREATE INDEX idx_age ON samples (age)")
 	cases := []struct {
@@ -81,7 +77,6 @@ func TestOptimizerJoinPushdown(t *testing.T) {
 	}
 }
 
-// TestOptimizerProjectionPushdown 验证过滤下推重映射投影列且不跨越可能失败的表达式
 func TestOptimizerProjectionPushdown(t *testing.T) {
 	f := newOptimizerFixture(t, "CREATE INDEX idx_age ON samples (age)")
 	project := f.compile(t, "SELECT age AS years FROM samples").(plan.QueryPlan)
@@ -96,7 +91,6 @@ func TestOptimizerProjectionPushdown(t *testing.T) {
 	}
 }
 
-// TestOptimizerIndexRanges 验证最紧开闭边界和复合索引完整等值匹配
 func TestOptimizerIndexRanges(t *testing.T) {
 	f := newOptimizerFixture(t, "CREATE INDEX idx_age ON samples (age)", "CREATE INDEX idx_pair ON samples (name, age)")
 	p := f.optimize(t, f.compile(t, "SELECT id FROM samples WHERE age > 18 AND age >= 20 AND age <= 25"))
@@ -108,5 +102,35 @@ func TestOptimizerIndexRanges(t *testing.T) {
 	keys := indexScans(p)[0].Range.Start.Key()
 	if !reflect.DeepEqual(keys, []datum.Value{datum.TextValue("A"), datum.IntValue(20)}) {
 		t.Fatalf("wrong composite order: %+v", keys)
+	}
+}
+
+func TestOptimizerCrossJoinPushdownAndTwoSidedRangePriority(t *testing.T) {
+	f := newOptimizerFixture(t, "CREATE INDEX idx_score ON samples (score)", "CREATE INDEX idx_age ON samples (age)")
+
+	p := f.optimize(t, f.compile(t, "SELECT id FROM samples WHERE score >= 10.0 AND age >= 18 AND age <= 25"))
+	scans := indexScans(p)
+	if len(scans) != 1 || scans[0].Range.Start.IsUnbounded() || scans[0].Range.End.IsUnbounded() || scans[0].Range.Start.Key()[0] != datum.IntValue(18) || scans[0].Range.End.Key()[0] != datum.IntValue(25) {
+		t.Fatalf("expected two-sided range on age [18, 25], got %+v", scans)
+	}
+
+	left := f.compile(t, "SELECT * FROM samples").(plan.QueryPlan)
+	right := f.compile(t, "SELECT * FROM samples").(plan.QueryPlan)
+	cols := append(append([]plan.OutputColumn(nil), left.OutputSchema().Columns...), right.OutputSchema().Columns...)
+	cross := &plan.JoinPlan{
+		Left:   left,
+		Right:  right,
+		Type:   plan.JoinInner,
+		Output: plan.OutputSchema{Columns: cols},
+	}
+	pred := &plan.BinaryExpr{
+		Op:    plan.BinaryEq,
+		Left:  &plan.ColumnRefExpr{ColIndex: 2, Type: datum.TypeInt},
+		Right: &plan.LiteralExpr{Value: datum.IntValue(20)},
+		Type:  datum.TypeBool,
+	}
+	optimized := f.optimize(t, &plan.FilterPlan{Input: cross, Predicate: pred})
+	if len(indexScans(optimized)) != 1 {
+		t.Fatalf("expected filter pushdown through conditionless join into IndexScan, got %#v", optimized)
 	}
 }

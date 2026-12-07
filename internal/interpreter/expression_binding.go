@@ -8,7 +8,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// bindExpression 将普通表达式绑定为带类型的静态表达式
 func bindExpression(node syntaxExpr, scope []boundColumn) (plan.ScalarExpr, error) {
 	switch node := node.(type) {
 	case *literalSyntax:
@@ -40,7 +39,6 @@ func bindExpression(node syntaxExpr, scope []boundColumn) (plan.ScalarExpr, erro
 	}
 }
 
-// bindUnary 校验一元运算类型并区分 NOT 与 NULL 检查
 func bindUnary(kind tokenKind, expr plan.ScalarExpr) (plan.ScalarExpr, error) {
 	op, dataType := plan.UnaryNeg, expr.ResultType()
 	switch kind {
@@ -66,7 +64,6 @@ func bindUnary(kind tokenKind, expr plan.ScalarExpr) (plan.ScalarExpr, error) {
 	return &plan.UnaryExpr{Op: op, Expr: expr, Type: dataType}, nil
 }
 
-// bindBinary 校验二元运算的操作数并保留 SQL NULL 比较语义
 func bindBinary(kind tokenKind, left, right plan.ScalarExpr) (plan.ScalarExpr, error) {
 	operators := map[tokenKind]plan.BinaryOp{
 		tokenPlus: plan.BinaryAdd, tokenMinus: plan.BinarySub, tokenStar: plan.BinaryMul, tokenSlash: plan.BinaryDiv,
@@ -92,17 +89,21 @@ func bindBinary(kind tokenKind, left, right plan.ScalarExpr) (plan.ScalarExpr, e
 		}
 		dataType = datum.TypeBool
 	case tokenPlus, tokenMinus, tokenStar, tokenSlash:
-		if dataType != datum.TypeInt && dataType != datum.TypeFloat && dataType != datum.TypeNull {
+		if (lt != datum.TypeNull && !isNumeric(lt)) || (rt != datum.TypeNull && !isNumeric(rt)) {
 			return nil, fmt.Errorf("arithmetic requires numeric operands: %w", dberr.ErrTypeMismatch)
 		}
-		if lt != rt && lt != datum.TypeNull && rt != datum.TypeNull {
-			return nil, fmt.Errorf("arithmetic types %s and %s differ: %w", lt, rt, dberr.ErrTypeMismatch)
+		if lt == datum.TypeFloat || rt == datum.TypeFloat {
+			dataType = datum.TypeFloat
 		}
 	default:
-		if lt != rt && lt != datum.TypeNull && rt != datum.TypeNull {
+		if lt != rt && lt != datum.TypeNull && rt != datum.TypeNull && !(isNumeric(lt) && isNumeric(rt)) {
 			return nil, fmt.Errorf("comparison types %s and %s differ: %w", lt, rt, dberr.ErrTypeMismatch)
 		}
 		dataType = datum.TypeBool
 	}
 	return &plan.BinaryExpr{Op: op, Left: left, Right: right, Type: dataType}, nil
+}
+
+func isNumeric(t datum.DataType) bool {
+	return t == datum.TypeInt || t == datum.TypeFloat
 }

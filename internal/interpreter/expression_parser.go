@@ -7,7 +7,6 @@ import (
 	"github.com/lainniay/godb/internal/dberr"
 )
 
-// parseExpression 按运算符优先级构造尚未绑定表列的表达式语法树
 func parseExpression(l *lexer, minimum int) (syntaxExpr, error) {
 	l.expressionDepth++
 	defer func() {
@@ -58,7 +57,6 @@ func parseExpression(l *lexer, minimum int) (syntaxExpr, error) {
 	}
 }
 
-// expressionPrecedence 给逻辑、比较和算术运算分配优先级
 func expressionPrecedence(kind tokenKind) int {
 	switch kind {
 	case tokenOr:
@@ -76,7 +74,6 @@ func expressionPrecedence(kind tokenKind) int {
 	}
 }
 
-// parsePrefix 解析字面量、列名、括号和前缀运算
 func parsePrefix(l *lexer) (syntaxExpr, error) {
 	next, err := l.peekToken()
 	if err != nil {
@@ -141,7 +138,6 @@ func parsePrefix(l *lexer) (syntaxExpr, error) {
 	}
 }
 
-// parseNamedExpression 区分普通列、限定列、通配符和聚合调用
 func parseNamedExpression(l *lexer) (syntaxExpr, error) {
 	name, err := expectToken(l, tokenIdentifier)
 	if err != nil {

@@ -50,7 +50,7 @@ func (e *executor) writeMutationRows(
 	query plan.QueryPlan,
 	write func(Record) error,
 ) (*ExecResult, error) {
-	input, err := e.BuildOperator(query, ctx)
+	input, err := e.buildOperator(query, ctx)
 	if err != nil {
 		return nil, err
 	}

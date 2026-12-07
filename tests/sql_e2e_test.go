@@ -1,5 +1,3 @@
-//go:build e2esql
-
 package e2e_test
 
 import (

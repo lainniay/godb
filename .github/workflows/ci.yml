@@ -22,7 +22,7 @@ jobs:
 
       - name: Check gofmt
         run: |
-          unformatted=$(gofmt -l cmd/ internal/)
+          unformatted=$(gofmt -l cmd/ internal/ tests/)
           if [ -n "$unformatted" ]; then
             echo "Unformatted files:"
             echo "$unformatted"
@@ -35,5 +35,5 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test baseline packages
-        run: go test -v ./internal/access/... ./internal/interpreter/...
+      - name: Test all packages
+        run: go test ./...

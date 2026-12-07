@@ -81,13 +81,13 @@ internal/interpreter ──▶ internal/execution ──▶ internal/access ─�
 修改 Go 代码后，执行以下命令验证格式、编译、静态检查与测试：
 
 ```bash
-gofmt -w cmd/ internal/
+gofmt -w cmd/ internal/ tests/
 go build ./...
 go vet ./...
 go test ./...
 ```
 
-也可按模块单独运行测试（当前 `internal/execution` 为待实现的 TDD 红灯入口）：
+也可按模块单独运行测试：
 
 ```bash
 go test -v ./internal/access/...

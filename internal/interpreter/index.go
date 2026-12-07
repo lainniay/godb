@@ -9,7 +9,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// parseCreate 区分建表和建索引并检查可用的表目录
 func parseCreate(l *lexer, catalog access.CatalogView) (plan.Statement, error) {
 	next, err := l.peekToken()
 	if err != nil {
@@ -34,7 +33,6 @@ func parseCreate(l *lexer, catalog access.CatalogView) (plan.Statement, error) {
 	return p, nil
 }
 
-// parseCreateIndex 将索引列名绑定为 ColumnID 并保留唯一性和 IF NOT EXISTS
 func parseCreateIndex(l *lexer, catalog access.CatalogView) (*plan.CreateIndexPlan, error) {
 	unique, err := consumeIf(l, tokenUnique)
 	if err != nil {
@@ -88,7 +86,6 @@ func parseCreateIndex(l *lexer, catalog access.CatalogView) (*plan.CreateIndexPl
 	}}, nil
 }
 
-// parseDrop 区分删表和删索引语法
 func parseDrop(l *lexer, catalog access.CatalogView) (plan.Statement, error) {
 	next, err := l.peekToken()
 	if err != nil {
@@ -100,7 +97,6 @@ func parseDrop(l *lexer, catalog access.CatalogView) (plan.Statement, error) {
 	return parseDropIndex(l, catalog)
 }
 
-// parseDropIndex 在只读目录中定位索引并保留缺失对象的零 ID 语义
 func parseDropIndex(l *lexer, catalog access.CatalogView) (*plan.DropIndexPlan, error) {
 	if _, err := expectToken(l, tokenIndex); err != nil {
 		return nil, err
@@ -137,7 +133,6 @@ func parseDropIndex(l *lexer, catalog access.CatalogView) (*plan.DropIndexPlan, 
 	return p, nil
 }
 
-// parseExistenceClause 读取完整的 IF EXISTS 或 IF NOT EXISTS 子句
 func parseExistenceClause(l *lexer, create bool) (bool, error) {
 	present, err := consumeIf(l, tokenIf)
 	if err != nil || !present {

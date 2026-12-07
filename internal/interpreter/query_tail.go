@@ -8,7 +8,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// parseQueryTail 按 SQL 顺序读取分组、HAVING、排序和分页
 func parseQueryTail(l *lexer, query *selectQuery) error {
 	grouped, err := consumeIf(l, tokenGroup)
 	if err != nil {
@@ -94,7 +93,6 @@ func parseQueryTail(l *lexer, query *selectQuery) error {
 	return err
 }
 
-// parseNonnegativeInteger 校验 LIMIT 和 OFFSET 的非负整数边界
 func parseNonnegativeInteger(l *lexer) (int64, error) {
 	value, err := parseLiteral(l)
 	if err != nil {

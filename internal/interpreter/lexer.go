@@ -13,7 +13,6 @@ type lexer struct {
 	expressionDepth int
 }
 
-// nextToken 从当前位置识别下一个 token 并保留其原始文本和字节位置
 func (l *lexer) nextToken() (token, error) {
 	if err := l.skipTrivia(); err != nil {
 		return token{}, err
@@ -66,6 +65,9 @@ func (l *lexer) nextToken() (token, error) {
 	}
 	if first == '\'' {
 		return l.readString()
+	}
+	if first == '"' {
+		return l.readQuotedIdentifier()
 	}
 	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
 		l.pos++
@@ -162,7 +164,6 @@ func (l *lexer) nextToken() (token, error) {
 	}, nil
 }
 
-// peekToken 通过副本预读 token 而不推进原始读取位置
 func (l *lexer) peekToken() (token, error) {
 	preview := *l
 	return preview.nextToken()

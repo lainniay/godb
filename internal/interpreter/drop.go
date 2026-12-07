@@ -9,7 +9,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// parseDropTable 绑定删表目标，仅在 IF EXISTS 下忽略表不存在错误
 func parseDropTable(l *lexer, catalog access.CatalogView) (*plan.DropTablePlan, error) {
 
 	_, err := expectToken(l, tokenTable)

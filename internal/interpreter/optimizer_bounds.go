@@ -6,7 +6,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// indexRange 为完整复合等值键或单列比较交集构造访问范围及匹配优先级
 func indexRange(index access.IndexSchema, constraints []indexConstraint, table *access.TableSchema, scan *plan.SeqScanPlan) (access.KeyRange, int) {
 	var keys []datum.Value
 	var single []indexConstraint
@@ -57,10 +56,12 @@ func indexRange(index access.IndexSchema, constraints []indexConstraint, table *
 	if !index.Capabilities.EqualityLookup && !keyRange.Start.IsUnbounded() && !keyRange.End.IsUnbounded() && keyRange.Start.Inclusive() && keyRange.End.Inclusive() && compareOptimizerValues(keyRange.Start.Key()[0], keyRange.End.Key()[0]) == 0 {
 		return access.KeyRange{}, 0
 	}
+	if !keyRange.Start.IsUnbounded() && !keyRange.End.IsUnbounded() {
+		return keyRange, 2
+	}
 	return keyRange, 1
 }
 
-// tighterBound 选择更紧的边界并在相同键值时优先开区间
 func tighterBound(current, candidate access.KeyBound, lower bool) access.KeyBound {
 	if current.IsUnbounded() {
 		return candidate
