@@ -18,12 +18,10 @@ type optimizerCatalog struct {
 	err   error
 }
 
-// GetTableByID 为能力和错误测试提供独立的只读目录结果
 func (c optimizerCatalog) GetTableByID(id access.TableID) (*access.TableSchema, error) {
 	return c.table, c.err
 }
 
-// TestOptimizerCapabilitiesAndCatalogErrors 验证索引能力限制、版本复核和错误传播
 func TestOptimizerCapabilitiesAndCatalogErrors(t *testing.T) {
 	f := newOptimizerFixture(t, "CREATE INDEX idx_age ON samples (age)")
 	table, err := f.txn.CatalogView().GetTableByName("samples")
@@ -83,7 +81,6 @@ func TestOptimizerCapabilitiesAndCatalogErrors(t *testing.T) {
 	}
 }
 
-// TestOptimizerImmutableAndIdempotent 验证各类表达式和子计划改写不污染输入且重复优化稳定
 func TestOptimizerImmutableAndIdempotent(t *testing.T) {
 	f := newOptimizerFixture(t, "CREATE INDEX idx_age ON samples (age)")
 	for _, sql := range []string{
@@ -113,7 +110,6 @@ func TestOptimizerImmutableAndIdempotent(t *testing.T) {
 	}
 }
 
-// TestOptimizerPaginationErrorBoundary 验证不能通过分页合并跳过原本必须求值的输入错误
 func TestOptimizerPaginationErrorBoundary(t *testing.T) {
 	for _, optimize := range []bool{false, true} {
 		f := newOptimizerFixture(t)
@@ -128,7 +124,6 @@ func TestOptimizerPaginationErrorBoundary(t *testing.T) {
 	}
 }
 
-// TestOptimizerResidualFilters 验证未匹配索引的条件和 OR 条件仍参与最终筛选
 func TestOptimizerResidualFilters(t *testing.T) {
 	f := newOptimizerFixture(t, "CREATE INDEX idx_age ON samples (age)")
 	for _, condition := range []string{"age = 20 OR age = 25", "age = 20 AND name = 'B'", "age = NULL"} {

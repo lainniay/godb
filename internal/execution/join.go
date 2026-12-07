@@ -48,6 +48,11 @@ func (o *joinOperator) Next() (Record, bool, error) {
 			o.rightPos++
 			row := concatJoinRows(o.leftRow, rightRow)
 
+			if o.condition == nil {
+				o.matched = true
+				return Record{Row: row}, true, nil
+			}
+
 			value, err := evalScalar(o.condition, row)
 			if err != nil {
 				return Record{}, false, err

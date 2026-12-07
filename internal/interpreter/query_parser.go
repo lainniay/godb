@@ -28,7 +28,6 @@ type selectQuery struct {
 	limit  *plan.LimitPlan
 }
 
-// parseSelect 解析 SELECT 子句并将延迟绑定的表达式组合为查询计划
 func parseSelect(l *lexer, catalog access.CatalogView) (plan.QueryPlan, error) {
 	query := &selectQuery{}
 	for {
@@ -49,8 +48,12 @@ func parseSelect(l *lexer, catalog access.CatalogView) (plan.QueryPlan, error) {
 			break
 		}
 	}
-	if _, err := expectToken(l, tokenFrom); err != nil {
+	hasFrom, err := consumeIf(l, tokenFrom)
+	if err != nil {
 		return nil, err
+	}
+	if !hasFrom {
+		return buildConstantSelect(query.items)
 	}
 	input, scope, err := parseFrom(l, catalog)
 	if err != nil {
@@ -67,7 +70,27 @@ func parseSelect(l *lexer, catalog access.CatalogView) (plan.QueryPlan, error) {
 	return buildSelect(query)
 }
 
-// consumeIf 仅在下一个 token 匹配时推进读取位置
+func buildConstantSelect(items []selectItem) (plan.QueryPlan, error) {
+	exprs := make([]plan.ScalarExpr, len(items))
+	cols := make([]plan.OutputColumn, len(items))
+	for i, item := range items {
+		expr, err := bindExpression(item.expr, nil)
+		if err != nil {
+			return nil, err
+		}
+		name := item.alias
+		if name == "" {
+			name = expressionName(item.expr)
+		}
+		exprs[i] = expr
+		cols[i] = plan.OutputColumn{Name: name, Type: expr.ResultType()}
+	}
+	return &plan.ValuesPlan{
+		Output: plan.OutputSchema{Columns: cols},
+		Rows:   [][]plan.ScalarExpr{exprs},
+	}, nil
+}
+
 func consumeIf(l *lexer, kind tokenKind) (bool, error) {
 	next, err := l.peekToken()
 	if err != nil {
@@ -80,7 +103,6 @@ func consumeIf(l *lexer, kind tokenKind) (bool, error) {
 	return true, err
 }
 
-// parseAlias 读取 AS 显式别名或紧随其后的普通标识符别名
 func parseAlias(l *lexer) (string, error) {
 	explicit, err := consumeIf(l, tokenAs)
 	if err != nil {
@@ -97,7 +119,6 @@ func parseAlias(l *lexer) (string, error) {
 	return "", nil
 }
 
-// parseTableSource 绑定单表及其可选别名并建立顺序扫描源
 func parseTableSource(l *lexer, catalog access.CatalogView) (plan.QueryPlan, []boundColumn, error) {
 	name, err := expectToken(l, tokenIdentifier)
 	if err != nil {
@@ -117,7 +138,6 @@ func parseTableSource(l *lexer, catalog access.CatalogView) (plan.QueryPlan, []b
 	return &plan.SeqScanPlan{TableID: table.ID, SchemaVersion: table.Version, Output: tableOutputSchema(table)}, tableColumns(table, alias), nil
 }
 
-// parseFrom 组合 INNER 和 LEFT JOIN 并按左右拼接后的列顺序绑定 ON
 func parseFrom(l *lexer, catalog access.CatalogView) (plan.QueryPlan, []boundColumn, error) {
 	input, scope, err := parseTableSource(l, catalog)
 	if err != nil {
@@ -177,7 +197,6 @@ func parseFrom(l *lexer, catalog access.CatalogView) (plan.QueryPlan, []boundCol
 	}
 }
 
-// parseWhere 将可选 WHERE 绑定为原始输入上的布尔过滤
 func parseWhere(l *lexer, input plan.QueryPlan, scope []boundColumn) (plan.QueryPlan, error) {
 	present, err := consumeIf(l, tokenWhere)
 	if err != nil || !present {

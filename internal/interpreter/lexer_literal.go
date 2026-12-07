@@ -2,11 +2,11 @@ package interpreter
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/lainniay/godb/internal/dberr"
 )
 
-// readNumber 读取整数或小数的原始文本
 func (l *lexer) readNumber() token {
 	start := l.pos
 
@@ -28,7 +28,6 @@ func (l *lexer) readNumber() token {
 	}
 }
 
-// readString 读取 SQL 字符串并保留外层引号和成对单引号转义
 func (l *lexer) readString() (token, error) {
 	start := l.pos
 	l.pos++
@@ -58,4 +57,34 @@ func (l *lexer) readString() (token, error) {
 		start,
 		dberr.ErrUnsupportedOp,
 	)
+}
+
+func (l *lexer) readQuotedIdentifier() (token, error) {
+	start := l.pos
+	l.pos++
+	var buf strings.Builder
+
+	for l.pos < len(l.sql) {
+		if l.sql[l.pos] != '"' {
+			buf.WriteByte(l.sql[l.pos])
+			l.pos++
+			continue
+		}
+		if l.pos+1 < len(l.sql) && l.sql[l.pos+1] == '"' {
+			buf.WriteByte('"')
+			l.pos += 2
+			continue
+		}
+		l.pos++
+		if buf.Len() == 0 {
+			return token{}, fmt.Errorf("empty quoted identifier at byte %d: %w", start, dberr.ErrUnsupportedOp)
+		}
+		return token{
+			kind: tokenIdentifier,
+			text: buf.String(),
+			pos:  start,
+		}, nil
+	}
+
+	return token{}, fmt.Errorf("unterminated quoted identifier at byte %d: %w", start, dberr.ErrUnsupportedOp)
 }

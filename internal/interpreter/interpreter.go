@@ -11,12 +11,10 @@ import (
 type sqlInterpreter struct {
 }
 
-// NewInterpreter 构造通过只读目录编译 SQL 的解释器
 func NewInterpreter() Interpreter {
 	return &sqlInterpreter{}
 }
 
-// Compile 解析单条 SQL 并生成静态计划或事务控制指令
 func (i *sqlInterpreter) Compile(
 	sql string,
 	catalog access.CatalogView,
@@ -103,7 +101,7 @@ func (i *sqlInterpreter) Compile(
 
 	if tok.kind != tokenEOF {
 		return nil, fmt.Errorf(
-			"unexpected token %q at byte %d:%w",
+			"unexpected token %q at byte %d: %w",
 			tok.text,
 			tok.pos,
 			dberr.ErrUnsupportedOp,

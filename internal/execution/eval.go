@@ -3,6 +3,7 @@ package execution
 import (
 	"cmp"
 	"errors"
+	"math"
 
 	"github.com/lainniay/godb/internal/datum"
 	"github.com/lainniay/godb/internal/dberr"
@@ -173,6 +174,12 @@ func evalLogic(op plan.BinaryOp, left, right datum.Value) (datum.Value, error) {
 
 func compareNonNull(left, right datum.Value) (int, error) {
 	if left.Type != right.Type {
+		if left.Type == datum.TypeInt && right.Type == datum.TypeFloat {
+			return compareIntFloat(left.Int, right.Float), nil
+		}
+		if left.Type == datum.TypeFloat && right.Type == datum.TypeInt {
+			return -compareIntFloat(right.Int, left.Float), nil
+		}
 		return 0, dberr.ErrTypeMismatch
 	}
 
@@ -194,6 +201,31 @@ func compareNonNull(left, right datum.Value) (int, error) {
 	default:
 		return 0, dberr.ErrTypeMismatch
 	}
+}
+
+func compareIntFloat(i int64, f float64) int {
+	if math.IsNaN(f) {
+		return 1
+	}
+	const maxInt64PlusOne = 9223372036854775808.0
+	if f >= maxInt64PlusOne {
+		return -1
+	}
+	if f < -maxInt64PlusOne {
+		return 1
+	}
+	truncated := math.Trunc(f)
+	truncInt := int64(truncated)
+	if i != truncInt {
+		return cmp.Compare(i, truncInt)
+	}
+	if f > truncated {
+		return -1
+	}
+	if f < truncated {
+		return 1
+	}
+	return 0
 }
 
 func evalArithmetic(expr *plan.BinaryExpr, left, right datum.Value) (datum.Value, error) {

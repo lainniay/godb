@@ -102,7 +102,7 @@ type AggregatePlan struct {
 	Output     OutputSchema
 }
 
-// LimitPlan 跳过前 Offset 条记录并最多输出 Limit 条
+// LimitPlan 跳过前 Offset 条记录并最多输出 Limit 条；Limit < 0 表示不限制输出条数
 type LimitPlan struct {
 	baseQueryPlan
 	Input  QueryPlan

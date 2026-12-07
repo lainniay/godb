@@ -4,16 +4,18 @@ type limitOperator struct {
 	input           Operator
 	remainingOffset int64
 	remainingLimit  int64
+	hasLimit        bool
 }
 
 func (o *limitOperator) Next() (Record, bool, error) {
-	if o.input == nil || o.remainingLimit <= 0 {
+	if o.input == nil || (o.hasLimit && o.remainingLimit <= 0) {
 		return Record{}, false, nil
 	}
 
 	for o.remainingOffset > 0 {
 		_, ok, err := o.input.Next()
 		if err != nil || !ok {
+			o.hasLimit = true
 			o.remainingLimit = 0
 			return Record{}, false, err
 		}
@@ -23,11 +25,14 @@ func (o *limitOperator) Next() (Record, bool, error) {
 
 	record, ok, err := o.input.Next()
 	if err != nil || !ok {
+		o.hasLimit = true
 		o.remainingLimit = 0
 		return Record{}, false, err
 	}
 
-	o.remainingLimit--
+	if o.hasLimit {
+		o.remainingLimit--
+	}
 	return record, true, nil
 }
 

@@ -9,12 +9,10 @@ import (
 type sqlOptimizer struct {
 }
 
-// NewOptimizer 构造基于索引能力选择访问路径的规则优化器
 func NewOptimizer() Optimizer {
 	return &sqlOptimizer{}
 }
 
-// Optimize 复制需要改写的计划节点并优化查询及写操作的输入树
 func (*sqlOptimizer) Optimize(p plan.Plan, catalog access.CatalogView) (plan.Plan, error) {
 	optimized, err := optimizePlan(p, catalog)
 	if err != nil {
@@ -23,7 +21,6 @@ func (*sqlOptimizer) Optimize(p plan.Plan, catalog access.CatalogView) (plan.Pla
 	return optimized, nil
 }
 
-// optimizePlan 对查询或写操作选择相应的输入树改写路径
 func optimizePlan(p plan.Plan, catalog access.CatalogView) (plan.Plan, error) {
 	switch p := p.(type) {
 	case plan.QueryPlan:
@@ -52,7 +49,6 @@ func optimizePlan(p plan.Plan, catalog access.CatalogView) (plan.Plan, error) {
 	}
 }
 
-// optimizeQuery 从叶到根改写输入树并保留过滤条件及物化边界
 func optimizeQuery(p plan.QueryPlan, catalog access.CatalogView) (plan.QueryPlan, error) {
 	switch p := p.(type) {
 	case *plan.FilterPlan:

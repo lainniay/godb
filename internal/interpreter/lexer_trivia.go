@@ -7,7 +7,6 @@ import (
 	"github.com/lainniay/godb/internal/dberr"
 )
 
-// skipTrivia 跳过字符串之外的空白和 SQL 注释并保留原始字节位置
 func (l *lexer) skipTrivia() error {
 	for l.pos < len(l.sql) {
 		switch l.sql[l.pos] {
@@ -32,7 +31,6 @@ func (l *lexer) skipTrivia() error {
 	return nil
 }
 
-// readComparison 识别单字符和双字符比较运算符
 func (l *lexer) readComparison() (token, error) {
 	start := l.pos
 	l.pos++

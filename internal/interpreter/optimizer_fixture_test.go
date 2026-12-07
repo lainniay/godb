@@ -17,7 +17,6 @@ type optimizerFixture struct {
 	executor  execution.Executor
 }
 
-// newOptimizerFixture 创建真实执行层和独立内存事务作为优化测试环境
 func newOptimizerFixture(t *testing.T, indexes ...string) *optimizerFixture {
 	t.Helper()
 	store := accessmvp.NewStore()
@@ -40,7 +39,6 @@ func newOptimizerFixture(t *testing.T, indexes ...string) *optimizerFixture {
 	return f
 }
 
-// compile 为测试 SQL 生成未经优化的真实执行计划
 func (f *optimizerFixture) compile(t *testing.T, sql string) plan.Plan {
 	t.Helper()
 	stmt, err := f.compiler.Compile(sql, f.txn.CatalogView())
@@ -50,7 +48,6 @@ func (f *optimizerFixture) compile(t *testing.T, sql string) plan.Plan {
 	return stmt.(plan.Plan)
 }
 
-// optimize 调用公开优化接口并检查错误
 func (f *optimizerFixture) optimize(t *testing.T, p plan.Plan) plan.Plan {
 	t.Helper()
 	optimized, err := f.optimizer.Optimize(p, f.txn.CatalogView())
@@ -60,7 +57,6 @@ func (f *optimizerFixture) optimize(t *testing.T, p plan.Plan) plan.Plan {
 	return optimized
 }
 
-// execute 在同一事务内执行原计划或优化计划并返回实际结果
 func (f *optimizerFixture) execute(t *testing.T, sql string, optimize bool) *execution.ExecResult {
 	t.Helper()
 	p := f.compile(t, sql)
@@ -74,7 +70,6 @@ func (f *optimizerFixture) execute(t *testing.T, sql string, optimize bool) *exe
 	return result
 }
 
-// indexScans 收集计划树中的索引访问节点
 func indexScans(p plan.Plan) []*plan.IndexScanPlan {
 	var result []*plan.IndexScanPlan
 	query, ok := p.(plan.QueryPlan)

@@ -14,7 +14,6 @@ type insertTarget struct {
 	indices []int
 }
 
-// parseInsert 解析插入目标和输入并生成完整的插入计划
 func parseInsert(l *lexer, catalog access.CatalogView) (*plan.InsertPlan, error) {
 
 	if _, err := expectToken(l, tokenInto); err != nil {
@@ -74,7 +73,6 @@ func parseInsert(l *lexer, catalog access.CatalogView) (*plan.InsertPlan, error)
 	}, nil
 }
 
-// parseInsertColumns 将 SQL 提供的列顺序映射到表列下标并拒绝缺失或重复列
 func parseInsertColumns(l *lexer, table *access.TableSchema) ([]int, error) {
 	next, err := l.peekToken()
 	if err != nil {
@@ -130,17 +128,17 @@ func parseInsertColumns(l *lexer, table *access.TableSchema) ([]int, error) {
 	}
 }
 
-// parseInsertRow 按表列顺序补齐默认值和 NULL 后覆盖本行提供的值
 func parseInsertRow(l *lexer, table *access.TableSchema, indices []int) ([]plan.ScalarExpr, error) {
 	if _, err := expectToken(l, tokenLeftParen); err != nil {
 		return nil, fmt.Errorf("read insert row opening: %w", err)
 	}
-	row := make(datum.Row, len(table.Columns))
+	exprs := make([]plan.ScalarExpr, len(table.Columns))
 	for i, column := range table.Columns {
-		row[i] = datum.NullValue()
+		value := datum.NullValue()
 		if column.Default != nil {
-			row[i] = *column.Default
+			value = *column.Default
 		}
+		exprs[i] = &plan.LiteralExpr{Value: value}
 	}
 	for position := 0; ; position++ {
 		if position >= len(indices) {
@@ -155,11 +153,15 @@ func parseInsertRow(l *lexer, table *access.TableSchema, indices []int) ([]plan.
 				return nil, fmt.Errorf("read DEFAULT value: %w", err)
 			}
 		} else {
-			value, err := parseLiteral(l)
+			node, err := parseExpression(l, 1)
 			if err != nil {
 				return nil, fmt.Errorf("read insert value %d: %w", position+1, err)
 			}
-			row[indices[position]] = value
+			expr, err := bindExpression(node, nil)
+			if err != nil {
+				return nil, fmt.Errorf("bind insert value %d: %w", position+1, err)
+			}
+			exprs[indices[position]] = expr
 		}
 		separator, err := l.nextToken()
 		if err != nil {
@@ -170,27 +172,15 @@ func parseInsertRow(l *lexer, table *access.TableSchema, indices []int) ([]plan.
 			if position+1 != len(indices) {
 				return nil, fmt.Errorf("got %d insert values, expected %d: %w", position+1, len(indices), dberr.ErrSchemaMismatch)
 			}
-			return insertRowExpressions(row, table)
+			for i, expr := range exprs {
+				if err := validateAssignment(expr.ResultType(), table.Columns[i]); err != nil {
+					return nil, err
+				}
+			}
+			return exprs, nil
 		case tokenComma:
 		default:
 			return nil, fmt.Errorf("expected comma or ) after insert value, got %q: %w", separator.text, dberr.ErrUnsupportedOp)
 		}
 	}
-}
-
-// insertRowExpressions 校验完整行的类型和非空约束并包装为常量表达式
-func insertRowExpressions(row datum.Row, table *access.TableSchema) ([]plan.ScalarExpr, error) {
-	exprs := make([]plan.ScalarExpr, len(row))
-	for i, value := range row {
-		column := table.Columns[i]
-		if value.IsNull() {
-			if column.NotNull || column.PrimaryKey {
-				return nil, fmt.Errorf("column %q cannot be NULL: %w", column.Name, dberr.ErrNotNullViolation)
-			}
-		} else if value.Type != column.Type {
-			return nil, fmt.Errorf("column %q expects %v, got %v: %w", column.Name, column.Type, value.Type, dberr.ErrTypeMismatch)
-		}
-		exprs[i] = &plan.LiteralExpr{Value: value}
-	}
-	return exprs, nil
 }

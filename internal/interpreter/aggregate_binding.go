@@ -14,7 +14,6 @@ type aggregateBinding struct {
 	scope []boundColumn
 }
 
-// containsAggregate 判断表达式是否需要分组聚合阶段
 func containsAggregate(node syntaxExpr) bool {
 	switch node := node.(type) {
 	case *callSyntax:
@@ -30,7 +29,6 @@ func containsAggregate(node syntaxExpr) bool {
 	}
 }
 
-// bind 将分组表达式和聚合调用映射到 AggregatePlan 的输出列
 func (a *aggregateBinding) bind(node syntaxExpr) (plan.ScalarExpr, error) {
 	if !containsAggregate(node) {
 		expr, err := bindExpression(node, a.scope)
@@ -73,7 +71,6 @@ func (a *aggregateBinding) bind(node syntaxExpr) (plan.ScalarExpr, error) {
 	}
 }
 
-// bindCall 校验聚合参数并复用 SELECT、HAVING 和 ORDER BY 中相同的聚合
 func (a *aggregateBinding) bindCall(call *callSyntax) (plan.ScalarExpr, error) {
 	functions := map[string]plan.AggFunc{
 		"COUNT": plan.AggCount, "SUM": plan.AggSum, "AVG": plan.AggAvg, "MIN": plan.AggMin, "MAX": plan.AggMax,

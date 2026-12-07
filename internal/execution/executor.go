@@ -47,12 +47,8 @@ func (e *executor) Execute(txn TxnContext, stmt plan.Statement) (*ExecResult, er
 		return new(ExecResult), nil
 	}
 
-	switch txn.State() {
-	case TxnActive:
-	case TxnAborted:
-		return nil, dberr.ErrTxnAborted
-	default:
-		return nil, dberr.ErrTxnClosed
+	if err := requireActiveTxn(txn); err != nil {
+		return nil, err
 	}
 
 	result := new(ExecResult)
@@ -75,4 +71,18 @@ func (e *executor) Execute(txn TxnContext, stmt plan.Statement) (*ExecResult, er
 	}
 
 	return result, nil
+}
+
+func requireActiveTxn(txn TxnContext) error {
+	if txn == nil {
+		return dberr.ErrTxnClosed
+	}
+	switch txn.State() {
+	case TxnActive:
+		return nil
+	case TxnAborted:
+		return dberr.ErrTxnAborted
+	default:
+		return dberr.ErrTxnClosed
+	}
 }

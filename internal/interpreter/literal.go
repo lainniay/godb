@@ -9,7 +9,6 @@ import (
 	"github.com/lainniay/godb/internal/dberr"
 )
 
-// parseLiteral 将带可选数字符号的 SQL 字面量转换为类型化值
 func parseLiteral(l *lexer) (datum.Value, error) {
 	tok, err := l.nextToken()
 	if err != nil {

@@ -9,7 +9,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// parseInsertSelect 将查询输出映射到目标完整列顺序并物化输入以隔离自表写入
 func parseInsertSelect(l *lexer, catalog access.CatalogView, target insertTarget) (*plan.InsertPlan, error) {
 	input, err := parseSelect(l, catalog)
 	if err != nil {

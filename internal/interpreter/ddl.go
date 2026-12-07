@@ -9,11 +9,10 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// expectToken 读取并核对预期 token，失败时保留原始位置和错误类型
 func expectToken(l *lexer, want tokenKind) (token, error) {
 	tok, err := l.nextToken()
 	if err != nil {
-		return token{}, fmt.Errorf("read expected token %w", err)
+		return token{}, fmt.Errorf("read expected token: %w", err)
 	}
 
 	if tok.kind != want {
@@ -29,7 +28,6 @@ func expectToken(l *lexer, want tokenKind) (token, error) {
 	return tok, nil
 }
 
-// parseColumn 解析单列定义与约束，将结束分隔符留给外层语句处理
 func parseColumn(l *lexer) (access.ColumnSchema, error) {
 	name, err := expectToken(l, tokenIdentifier)
 	if err != nil {
@@ -144,7 +142,6 @@ func parseColumn(l *lexer) (access.ColumnSchema, error) {
 	}
 }
 
-// parseCreateTable 解析建表结构及 IF NOT EXISTS 并拒绝重复列名
 func parseCreateTable(l *lexer) (*plan.CreateTablePlan, error) {
 
 	_, err := expectToken(l, tokenTable)
@@ -183,25 +180,48 @@ func parseCreateTable(l *lexer) (*plan.CreateTablePlan, error) {
 	}
 
 	var columns []access.ColumnSchema
+	var tablePK []string
+	hasInlinePK := false
 
 	for {
-
-		column, err := parseColumn(l)
+		next, err := l.peekToken()
 		if err != nil {
-			return nil, fmt.Errorf("parse table column: %w", err)
+			return nil, fmt.Errorf("peek table element: %w", err)
 		}
 
-		for _, existing := range columns {
-			if existing.Name == column.Name {
-				return nil, fmt.Errorf(
-					"duplicate column %q: %w",
-					column.Name,
-					dberr.ErrColumnAlreadyExist,
-				)
+		if next.kind == tokenPrimary {
+			if len(tablePK) > 0 || hasInlinePK {
+				return nil, fmt.Errorf("duplicate PRIMARY KEY constraint: %w", dberr.ErrUnsupportedOp)
 			}
-		}
+			pkCols, err := parseTablePrimaryKey(l)
+			if err != nil {
+				return nil, fmt.Errorf("parse table PRIMARY KEY: %w", err)
+			}
+			tablePK = pkCols
+		} else {
+			column, err := parseColumn(l)
+			if err != nil {
+				return nil, fmt.Errorf("parse table column: %w", err)
+			}
 
-		columns = append(columns, column)
+			for _, existing := range columns {
+				if existing.Name == column.Name {
+					return nil, fmt.Errorf(
+						"duplicate column %q: %w",
+						column.Name,
+						dberr.ErrColumnAlreadyExist,
+					)
+				}
+			}
+			if column.PrimaryKey {
+				if len(tablePK) > 0 {
+					return nil, fmt.Errorf("duplicate PRIMARY KEY constraint: %w", dberr.ErrUnsupportedOp)
+				}
+				hasInlinePK = true
+			}
+
+			columns = append(columns, column)
+		}
 
 		separator, err := l.nextToken()
 		if err != nil {
@@ -209,11 +229,16 @@ func parseCreateTable(l *lexer) (*plan.CreateTablePlan, error) {
 		}
 
 		switch separator.kind {
-
 		case tokenComma:
 			continue
 
 		case tokenRightParen:
+			if len(columns) == 0 {
+				return nil, fmt.Errorf("table %q requires at least one column: %w", name.text, dberr.ErrSchemaMismatch)
+			}
+			if err := applyTablePrimaryKey(columns, tablePK); err != nil {
+				return nil, err
+			}
 			return &plan.CreateTablePlan{
 				Schema: &access.TableSchema{
 					Name:    name.text,
@@ -229,4 +254,62 @@ func parseCreateTable(l *lexer) (*plan.CreateTablePlan, error) {
 			)
 		}
 	}
+}
+
+func parseTablePrimaryKey(l *lexer) ([]string, error) {
+	if _, err := expectToken(l, tokenPrimary); err != nil {
+		return nil, err
+	}
+	if _, err := expectToken(l, tokenKey); err != nil {
+		return nil, err
+	}
+	if _, err := expectToken(l, tokenLeftParen); err != nil {
+		return nil, err
+	}
+	var names []string
+	for {
+		col, err := expectToken(l, tokenIdentifier)
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, col.text)
+		sep, err := l.nextToken()
+		if err != nil {
+			return nil, err
+		}
+		switch sep.kind {
+		case tokenComma:
+			continue
+		case tokenRightParen:
+			return names, nil
+		default:
+			return nil, fmt.Errorf("expected comma or ) in PRIMARY KEY, got %q: %w", sep.text, dberr.ErrUnsupportedOp)
+		}
+	}
+}
+
+func applyTablePrimaryKey(columns []access.ColumnSchema, pkCols []string) error {
+	seen := make(map[string]bool, len(pkCols))
+	for _, colName := range pkCols {
+		if seen[colName] {
+			return fmt.Errorf("duplicate primary key column %q: %w", colName, dberr.ErrColumnAlreadyExist)
+		}
+		seen[colName] = true
+		idx := -1
+		for i := range columns {
+			if columns[i].Name == colName {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("primary key column %q does not exist: %w", colName, dberr.ErrColumnNotFound)
+		}
+		if columns[idx].Default != nil && columns[idx].Default.IsNull() {
+			return fmt.Errorf("NULL default for PRIMARY KEY column %q: %w", colName, dberr.ErrNotNullViolation)
+		}
+		columns[idx].PrimaryKey = true
+		columns[idx].NotNull = true
+	}
+	return nil
 }

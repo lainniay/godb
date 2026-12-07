@@ -9,7 +9,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// parseUpdate 绑定赋值和筛选条件并物化待更新记录以隔离扫描与写入
 func parseUpdate(l *lexer, catalog access.CatalogView) (*plan.UpdatePlan, error) {
 	table, scope, scan, err := parseMutationTarget(l, catalog)
 	if err != nil {
@@ -80,7 +79,6 @@ func parseUpdate(l *lexer, catalog access.CatalogView) (*plan.UpdatePlan, error)
 	return &plan.UpdatePlan{TableID: table.ID, SchemaVersion: table.Version, Input: &plan.MaterializePlan{Input: input}, Assignments: assignments}, nil
 }
 
-// parseDelete 绑定删除条件并通过物化保留稳定的目标记录身份
 func parseDelete(l *lexer, catalog access.CatalogView) (*plan.DeletePlan, error) {
 	if _, err := expectToken(l, tokenFrom); err != nil {
 		return nil, err
@@ -96,7 +94,6 @@ func parseDelete(l *lexer, catalog access.CatalogView) (*plan.DeletePlan, error)
 	return &plan.DeletePlan{TableID: table.ID, SchemaVersion: table.Version, Input: &plan.MaterializePlan{Input: input}}, nil
 }
 
-// parseMutationTarget 为单表写操作建立目标元数据、别名和扫描输入
 func parseMutationTarget(l *lexer, catalog access.CatalogView) (*access.TableSchema, []boundColumn, plan.QueryPlan, error) {
 	name, err := expectToken(l, tokenIdentifier)
 	if err != nil {
@@ -117,7 +114,6 @@ func parseMutationTarget(l *lexer, catalog access.CatalogView) (*access.TableSch
 	return table, tableColumns(table, alias), scan, nil
 }
 
-// validateAssignment 检查静态赋值类型并拒绝明确写入必填列的 NULL
 func validateAssignment(dataType datum.DataType, column access.ColumnSchema) error {
 	if dataType == datum.TypeNull {
 		if column.NotNull || column.PrimaryKey {

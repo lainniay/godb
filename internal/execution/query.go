@@ -8,7 +8,7 @@ func (e *executor) executeQuery(txn TxnContext, query plan.QueryPlan) (*ExecResu
 		Access: e.store,
 	}
 
-	root, err := e.BuildOperator(query, ctx)
+	root, err := e.buildOperator(query, ctx)
 	if err != nil {
 		return nil, err
 	}

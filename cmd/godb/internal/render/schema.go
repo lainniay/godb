@@ -40,6 +40,7 @@ func WriteSchema(w io.Writer, table *access.TableSchema) error {
 		fmt.Fprintf(&schema, ",\n  PRIMARY KEY (%s)", strings.Join(primary, ", "))
 	}
 	schema.WriteString("\n);\n")
+	suppressedUnique := make(map[access.ColumnID]bool)
 	for _, index := range table.Indexes {
 		if index.Primary {
 			continue
@@ -53,7 +54,8 @@ func WriteSchema(w io.Writer, table *access.TableSchema) error {
 			col := table.Columns[slices.IndexFunc(table.Columns, func(col access.ColumnSchema) bool {
 				return col.ID == id
 			})]
-			if col.Unique && !col.PrimaryKey && index.Name == "uq_"+table.Name+"_"+col.Name {
+			if col.Unique && !col.PrimaryKey && !suppressedUnique[id] && strings.HasPrefix(index.Name, "uq_") {
+				suppressedUnique[id] = true
 				continue
 			}
 		}

@@ -18,10 +18,16 @@ type pointGetOperator struct {
 }
 
 func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (Operator, error) {
-	if ctx == nil || ctx.Txn == nil || ctx.Access == nil {
+	if ctx == nil || ctx.Access == nil {
 		return nil, dberr.ErrTxnClosed
 	}
+	if err := requireActiveTxn(ctx.Txn); err != nil {
+		return nil, err
+	}
+	return e.buildOperator(query, ctx)
+}
 
+func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (Operator, error) {
 	switch p := query.(type) {
 	case *plan.SeqScanPlan:
 		if err := checkTableVersion(ctx, p.TableID, p.SchemaVersion); err != nil {
@@ -75,7 +81,7 @@ func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		return op, nil
 
 	case *plan.FilterPlan:
-		input, err := e.BuildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -85,7 +91,7 @@ func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		}, nil
 
 	case *plan.ProjectPlan:
-		input, err := e.BuildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -100,7 +106,7 @@ func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		}, nil
 
 	case *plan.MaterializePlan:
-		input, err := e.BuildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -108,7 +114,7 @@ func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		return &materializeOperator{input: input}, nil
 
 	case *plan.SortPlan:
-		input, err := e.BuildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -119,7 +125,7 @@ func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		}, nil
 
 	case *plan.LimitPlan:
-		input, err := e.BuildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -128,6 +134,7 @@ func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 			input:           input,
 			remainingOffset: p.Offset,
 			remainingLimit:  p.Limit,
+			hasLimit:        p.Limit >= 0,
 		}, nil
 
 	case *plan.JoinPlan:
@@ -135,12 +142,12 @@ func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 			return nil, dberr.ErrUnsupportedOp
 		}
 
-		left, err := e.BuildOperator(p.Left, ctx)
+		left, err := e.buildOperator(p.Left, ctx)
 		if err != nil {
 			return nil, err
 		}
 
-		right, err := e.BuildOperator(p.Right, ctx)
+		right, err := e.buildOperator(p.Right, ctx)
 		if err != nil {
 			_ = left.Close()
 			return nil, err
@@ -155,7 +162,7 @@ func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		}, nil
 
 	case *plan.AggregatePlan:
-		input, err := e.BuildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, ctx)
 		if err != nil {
 			return nil, err
 		}

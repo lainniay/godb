@@ -8,7 +8,6 @@ import (
 	"github.com/lainniay/godb/internal/execution/plan"
 )
 
-// foldExpression 复制表达式树并折叠可以无错误求值的常量子树
 func foldExpression(expr plan.ScalarExpr) plan.ScalarExpr {
 	switch expr := expr.(type) {
 	case *plan.UnaryExpr:
@@ -56,7 +55,6 @@ func foldExpression(expr plan.ScalarExpr) plan.ScalarExpr {
 	}
 }
 
-// foldBinary 在操作数均为常量时保留运行时的 NULL、类型和除零语义
 func foldBinary(expr *plan.BinaryExpr, left, right datum.Value) (datum.Value, bool) {
 	if expr.Op == plan.BinaryAnd || expr.Op == plan.BinaryOr {
 		l, le := left.AsTriBool()
@@ -148,7 +146,6 @@ func foldBinary(expr *plan.BinaryExpr, left, right datum.Value) (datum.Value, bo
 	return datum.Value{}, false
 }
 
-// compareOptimizerValues 比较同类型非空常量以收紧索引边界
 func compareOptimizerValues(left, right datum.Value) int {
 	switch left.Type {
 	case datum.TypeInt:
@@ -170,7 +167,6 @@ func compareOptimizerValues(left, right datum.Value) int {
 	}
 }
 
-// safeScalar 标记可在过滤下推时重新求值且不会产生运行时算术错误的表达式
 func safeScalar(expr plan.ScalarExpr) bool {
 	switch expr := expr.(type) {
 	case *plan.LiteralExpr, *plan.ColumnRefExpr:

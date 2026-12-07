@@ -312,6 +312,9 @@ func testDDL(t *testing.T, interp interpreter.Interpreter) {
 	if !ok || alterAdd == nil || alterAdd.Column.Name != "grade" || alterAdd.Column.Type != datum.TypeText {
 		t.Fatalf("[%s] unexpected AlterAddColumn action: %#v", sql, action)
 	}
+	if _, err := env.store.AlterTable(env.txn, env.students.ID, action); err != nil {
+		t.Fatalf("AlterTable(%s) failed: %v", sql, err)
+	}
 
 	sql = "ALTER TABLE students ADD COLUMN active BOOL NOT NULL DEFAULT TRUE"
 	action = compileAlter(sql)
@@ -325,6 +328,9 @@ func testDDL(t *testing.T, interp interpreter.Interpreter) {
 	alterRenameCol, ok := action.(*access.RenameColumnAction)
 	if !ok || alterRenameCol == nil || alterRenameCol.ColumnName != "grade" || alterRenameCol.NewName != "level" {
 		t.Fatalf("[%s] unexpected AlterRenameColumn action: %#v", sql, action)
+	}
+	if _, err := env.store.AlterTable(env.txn, env.students.ID, action); err != nil {
+		t.Fatalf("AlterTable(%s) failed: %v", sql, err)
 	}
 
 	sql = "ALTER TABLE students DROP COLUMN level"
