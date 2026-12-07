@@ -107,10 +107,6 @@ func (f executeFunc) Execute(txn execution.TxnContext, stmt plan.Statement) (*ex
 	return f(txn, stmt)
 }
 
-func (executeFunc) BuildOperator(plan.QueryPlan, *execution.ExecutionContext) (execution.Operator, error) {
-	panic("unexpected BuildOperator")
-}
-
 func fixtureSession(t *testing.T, hooks StoreHooks, logger *slog.Logger) (*Session, *testTxnManager) {
 	t.Helper()
 	s, mgr := sharedFixtureSession(t, NewInstance(accessmvp.NewStore(), hooks, logger))

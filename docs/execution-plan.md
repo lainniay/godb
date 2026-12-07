@@ -11,7 +11,7 @@
 1. **下行提交契约（`plan.Statement`）**：`SQL Interpreter` 输出静态、不可变、已完成语义校验的执行计划或事务控制指令，交由 `Execution Layer` 执行。
 2. **只读元数据视图契约（`access.CatalogView`）**：`SQL Interpreter` 在绑定与优化阶段通过当前活动事务上下文获取事务内可见的只读元数据视图，确保“校验、优化、执行”看到一致的元数据状态。
 
-本接口采用 **Plan Tree（声明式计划树） + 拉取式算子迭代（Pull-based Operator）** 模型：`SQL Interpreter` 产出静态 `plan.Plan`，`Execution Layer` 将静态 `plan.QueryPlan` 实例化为有状态的运行时 `execution.Operator` 树并执行。
+本接口采用 **Plan Tree（声明式计划树） + 内部拉取式算子迭代（Pull-based Operator）** 模型：`SQL Interpreter` 产出静态 `plan.Plan`，`Execution Layer` 在 `Executor.Execute` 内部将静态 `plan.QueryPlan` 实例化为有状态的运行时算子树并执行。
 
 ---
 
@@ -26,8 +26,8 @@
 | `OutputSchema` | `plan.OutputSchema`（`plan/schema.go`） | `QueryPlan` 输出列的强类型契约，独立于 `RowIdentity` | 否 |
 | `CatalogView` | `access.CatalogView`（`access/interface.go`） | 事务内可见的只读元数据视图（`GetTableByName` / `GetTableByID` / `ListTables`） | 只读视图 |
 | `TxnContext` | `execution.TxnContext`（`execution/interface.go`） | 活动事务的运行时上下文（`ID`、`State`、`CatalogView`、`AccessTxn`） | 是 |
-| `Operator` | `execution.Operator`（`execution/interface.go`） | 由 `QueryPlan` 实例化出的运行时算子，提供 `Next() / Close()` 接口 | 是 |
-| `Record` | `execution.Record`（`execution/interface.go`） | 算子间流动的数据单元，承载 `datum.Row` 及可选 `*execution.RowIdentity` | 是 |
+| `Operator` | `internal/execution` 内部算子接口 | 由 `QueryPlan` 在执行层内部实例化出的运行时算子，提供 `Next() / Close()` | 是 |
+| `Record` | `internal/execution` 内部记录单元 | 算子间流动的数据单元，承载 `datum.Row` 及可选行定位身份 | 是 |
 
 ---
 
@@ -94,7 +94,7 @@ SQL 的绑定、优化与执行必须在同一 `TxnContext` 下基于相容的�
 ### 1. Plan 与 Operator 分离
 
 * `Plan` 静态不可变，优化器通过树变换产出新 `Plan`（`Optimize(plan.Plan, access.CatalogView) (plan.Plan, error)`），不得原地修改输入计划。
-* `Execution Layer` 通过 `BuildOperator(plan.QueryPlan, *execution.ExecutionContext)` 构造运行时 `Operator` 树，以 `Next / Close` 驱动执行。
+* `Execution Layer` 在 `Execute` 校验活动事务后，内部构造运行时算子树并以 `Next / Close` 驱动执行，不对外暴露原始算子构造入口。
 
 ### 2. `OutputSchema` 与 `RowIdentity` 分离
 

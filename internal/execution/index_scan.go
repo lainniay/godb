@@ -12,23 +12,23 @@ type indexScanOperator struct {
 	iterator access.IndexIterator
 }
 
-func (o *indexScanOperator) Next() (Record, bool, error) {
+func (o *indexScanOperator) Next() (execRecord, bool, error) {
 	if o.iterator == nil {
-		return Record{}, false, nil
+		return execRecord{}, false, nil
 	}
 
 	entry, ok, err := o.iterator.Next()
 	if err != nil || !ok {
-		return Record{}, false, err
+		return execRecord{}, false, err
 	}
 
 	row, found, err := o.store.Get(o.txn, o.tableID, entry.RowKey)
 	if err != nil {
-		return Record{}, false, err
+		return execRecord{}, false, err
 	}
 	if !found {
 		// 同一事务中的索引项应指向可见的表记录
-		return Record{}, false, dberr.ErrRowNotFound
+		return execRecord{}, false, dberr.ErrRowNotFound
 	}
 
 	return tableRecord(o.tableID, entry.RowKey, row), true, nil

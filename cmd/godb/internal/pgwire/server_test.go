@@ -97,10 +97,6 @@ func (e *storageExecutor) Execute(ctx execution.TxnContext, stmt plan.Statement)
 	panic("unexpected test statement")
 }
 
-func (e *storageExecutor) BuildOperator(plan.QueryPlan, *execution.ExecutionContext) (execution.Operator, error) {
-	panic("unexpected BuildOperator")
-}
-
 type storageServer struct {
 	addr      string
 	path      string

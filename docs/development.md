@@ -104,7 +104,7 @@ go test -v ./internal/interpreter/...
 
 ### 1. 目标接口与依赖边界
 
-* **核心接口**：`internal/execution/interface.go` 中的 `TxnManager`、`TxnContext`、`Executor`、`Operator`。
+* **核心接口**：`internal/execution/interface.go` 中的 `TxnManager`、`TxnContext`、`Executor`（拉取式算子 `operator`、`execRecord`、`rowIdentity` 为包内实现细节，不对外导出）。
 * **入口文件**：
   * `internal/execution/txn_manager.go`：未导出实现 `txnManager` 与导出构造器 `NewTxnManager(store access.DataAccess) TxnManager`。
   * `internal/execution/executor.go`：未导出实现 `executor` 与导出构造器 `NewExecutor(store access.DataAccess, txnMgr TxnManager) Executor`。
@@ -129,9 +129,9 @@ go test -v ./internal/interpreter/...
 
 ### 3. 算子、求值与数据流语义
 
-1. **计划与算子分离**：每次执行静态 `QueryPlan` 必须通过 `BuildOperator` 实例化为全新 `Operator` 树。`Next()` 区分有效记录 `(rec, true, nil)`、流结束 `(Record{}, false, nil)` 与错误 `(Record{}, false, err)`；`Close()` 必须级联释放所有子算子与底层游标且幂等。
+1. **计划与算子分离**：每次执行静态 `QueryPlan` 必须在包内通过 `buildOperator` 实例化为全新算子树。`Next()` 区分有效记录 `(rec, true, nil)`、流结束 `(zero, false, nil)` 与错误 `(zero, false, err)`；`Close()` 必须级联释放所有子算子与底层游标且幂等。
 2. **Schema 版本与 DDL 幂等标志**：访问表记录或执行变更前校验目标表 `TableSchema.Version` 与计划绑定版本，不一致时返回 `dberr.ErrSchemaConflict`。`IfNotExists` 命中已存在错误或 `IfExists` 命中零值 ID / 不存在错误时视作成功空操作。
-3. **独立 `RowIdentity` 与 `MaterializePlan` 快照**：表扫描在 `Record.Identity` 中携带 `TableID` 与 `RowKey.Clone()`，绝不混入 `OutputSchema`；`MaterializePlan` 一次性物化上游并深拷贝 `Row.Clone()` 与 `Identity.Clone()` 后关闭上游游标，确保 Halloween Problem 与自表 `INSERT ... SELECT` 安全。
+3. **独立 `RowIdentity` 与 `MaterializePlan` 快照**：表扫描在内部记录的身份字段中携带 `tableID` 与 `key.Clone()`，绝不混入 `OutputSchema`；`MaterializePlan` 一次性物化上游并深拷贝行值与行身份后关闭上游游标，确保 Halloween Problem 与自表 `INSERT ... SELECT` 安全。
 4. **标量求值与 SQL 三值逻辑**：
    * 算术与一元 `-` 遇 `NULL` 返回 `NULL`；普通比较遇 `NULL`（含 `NULL = NULL`）返回 `NULL`（即 `TriUnknown`）；`IS NULL` / `IS NOT NULL` 始终返回确定布尔值。
    * `AND` / `OR` / `NOT` 严格遵循三值真值表；`FilterPlan` 与 `JoinPlan` 条件通过 `Value.AsTriBool()` 仅放行 `datum.TriTrue`。

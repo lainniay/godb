@@ -109,7 +109,10 @@ func (s *aggregateState) result(expr plan.AggregateExpr) datum.Value {
 }
 
 func encodeAggregateKey(values datum.Row) string {
-	var key []byte
+	return string(appendEncodedKey(nil, values))
+}
+
+func appendEncodedKey(key []byte, values datum.Row) []byte {
 	for _, value := range values {
 		key = append(key, byte(value.Type))
 
@@ -142,5 +145,5 @@ func encodeAggregateKey(values datum.Row) string {
 			}
 		}
 	}
-	return string(key)
+	return key
 }

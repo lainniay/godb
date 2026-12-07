@@ -91,8 +91,11 @@ func optimizeQuery(p plan.QueryPlan, catalog access.CatalogView) (plan.QueryPlan
 		copy := *p
 		copy.OrderBy = simplifySortKeys(p.OrderBy)
 		input, err := optimizeQuery(p.Input, catalog)
+		if err != nil {
+			return nil, err
+		}
 		copy.Input = input
-		return &copy, err
+		return eliminateRedundantSort(&copy, catalog)
 	case *plan.AggregatePlan:
 		copy := *p
 		copy.GroupBy = foldExpressions(p.GroupBy)
@@ -111,7 +114,11 @@ func optimizeQuery(p plan.QueryPlan, catalog access.CatalogView) (plan.QueryPlan
 		if err != nil {
 			return nil, err
 		}
-		return simplifyLimit(&copy), nil
+		simplified := simplifyLimit(&copy)
+		if limit, ok := simplified.(*plan.LimitPlan); ok {
+			return optimizeOrderedLimit(limit, catalog)
+		}
+		return simplified, nil
 	case *plan.MaterializePlan:
 		copy := *p
 		input, err := optimizeQuery(p.Input, catalog)

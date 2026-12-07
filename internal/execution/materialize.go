@@ -1,20 +1,20 @@
 package execution
 
 type materializeOperator struct {
-	input   Operator
-	records []Record
+	input   operator
+	records []execRecord
 	pos     int
 }
 
-func (o *materializeOperator) Next() (Record, bool, error) {
+func (o *materializeOperator) Next() (execRecord, bool, error) {
 	if o.input != nil {
 		if err := o.load(); err != nil {
-			return Record{}, false, err
+			return execRecord{}, false, err
 		}
 	}
 
 	if o.pos >= len(o.records) {
-		return Record{}, false, nil
+		return execRecord{}, false, nil
 	}
 
 	record := o.records[o.pos]
@@ -26,7 +26,7 @@ func (o *materializeOperator) load() error {
 	input := o.input
 	o.input = nil
 
-	var snapshot []Record
+	var snapshot []execRecord
 	for {
 		record, ok, err := input.Next()
 		if err != nil {
@@ -38,9 +38,9 @@ func (o *materializeOperator) load() error {
 		}
 
 		// 物化算子复制行值和行键，避免子算子复用缓冲区时改写快照
-		snapshot = append(snapshot, Record{
-			Row:      record.Row.Clone(),
-			Identity: record.Identity.Clone(),
+		snapshot = append(snapshot, execRecord{
+			row:      record.row.Clone(),
+			identity: record.identity.clone(),
 		})
 	}
 

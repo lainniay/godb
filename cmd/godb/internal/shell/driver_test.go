@@ -105,10 +105,6 @@ func (f executeFunc) Execute(txn execution.TxnContext, stmt plan.Statement) (*ex
 	return f(txn, stmt)
 }
 
-func (executeFunc) BuildOperator(plan.QueryPlan, *execution.ExecutionContext) (execution.Operator, error) {
-	panic("unexpected BuildOperator")
-}
-
 func fixtureDriverSession(t *testing.T, onExecute func()) (*session.Session, *testTxnManager) {
 	t.Helper()
 	store := accessmvp.NewStore()

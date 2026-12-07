@@ -3,6 +3,7 @@ package execution_test
 import (
 	"errors"
 	"math"
+	"reflect"
 	"testing"
 
 	"github.com/lainniay/godb/internal/access"
@@ -12,29 +13,6 @@ import (
 	"github.com/lainniay/godb/internal/execution"
 	"github.com/lainniay/godb/internal/execution/plan"
 )
-
-func TestBuildOperatorRejectsNonActiveTxn(t *testing.T) {
-	store := accessmvp.NewStore()
-	txnMgr := execution.NewTxnManager(store)
-	exec := execution.NewExecutor(store, txnMgr)
-
-	txn, err := txnMgr.Begin()
-	if err != nil {
-		t.Fatalf("Begin failed: %v", err)
-	}
-	txnMgr.Abort(txn)
-
-	query := &plan.ValuesPlan{}
-	if _, err := exec.BuildOperator(query, &execution.ExecutionContext{Txn: txn, Access: store}); !errors.Is(err, dberr.ErrTxnAborted) {
-		t.Fatalf("expected ErrTxnAborted, got %v", err)
-	}
-	if err := txnMgr.Rollback(txn); err != nil {
-		t.Fatalf("Rollback failed: %v", err)
-	}
-	if _, err := exec.BuildOperator(query, &execution.ExecutionContext{Txn: txn, Access: store}); !errors.Is(err, dberr.ErrTxnClosed) {
-		t.Fatalf("expected ErrTxnClosed, got %v", err)
-	}
-}
 
 func TestExecutionMixedIntFloatCompare(t *testing.T) {
 	store := accessmvp.NewStore()
@@ -373,5 +351,268 @@ func TestExecutionPointGetSchemaConflictAggAndSwap(t *testing.T) {
 	}
 	if txn2.State() != execution.TxnAborted {
 		t.Fatalf("expected TxnAborted after division by zero, got %d", txn2.State())
+	}
+}
+
+func TestExecutionHashJoinEdgeCases(t *testing.T) {
+	store := accessmvp.NewStore()
+	txnMgr := execution.NewTxnManager(store)
+	exec := execution.NewExecutor(store, txnMgr)
+
+	txn, err := txnMgr.Begin()
+	if err != nil {
+		t.Fatalf("Begin failed: %v", err)
+	}
+
+	leftOut := plan.OutputSchema{
+		Columns: []plan.OutputColumn{
+			{Name: "lk", Type: datum.TypeInt},
+			{Name: "lt", Type: datum.TypeText},
+			{Name: "lv", Type: datum.TypeInt},
+		},
+	}
+	rightOut := plan.OutputSchema{
+		Columns: []plan.OutputColumn{
+			{Name: "rk", Type: datum.TypeInt},
+			{Name: "rt", Type: datum.TypeText},
+			{Name: "rv", Type: datum.TypeInt},
+		},
+	}
+	joinOut := plan.OutputSchema{
+		Columns: append(append([]plan.OutputColumn(nil), leftOut.Columns...), rightOut.Columns...),
+	}
+
+	left := &plan.ValuesPlan{
+		Output: leftOut,
+		Rows: [][]plan.ScalarExpr{
+			{&plan.LiteralExpr{Value: datum.IntValue(1)}, &plan.LiteralExpr{Value: datum.TextValue("a")}, &plan.LiteralExpr{Value: datum.IntValue(10)}},
+			{&plan.LiteralExpr{Value: datum.IntValue(1)}, &plan.LiteralExpr{Value: datum.TextValue("a")}, &plan.LiteralExpr{Value: datum.IntValue(30)}},
+			{&plan.LiteralExpr{Value: datum.NullValue()}, &plan.LiteralExpr{Value: datum.TextValue("a")}, &plan.LiteralExpr{Value: datum.IntValue(5)}},
+			{&plan.LiteralExpr{Value: datum.IntValue(2)}, &plan.LiteralExpr{Value: datum.TextValue("b")}, &plan.LiteralExpr{Value: datum.IntValue(20)}},
+		},
+	}
+	right := &plan.ValuesPlan{
+		Output: rightOut,
+		Rows: [][]plan.ScalarExpr{
+			{&plan.LiteralExpr{Value: datum.IntValue(1)}, &plan.LiteralExpr{Value: datum.TextValue("a")}, &plan.LiteralExpr{Value: datum.IntValue(20)}},
+			{&plan.LiteralExpr{Value: datum.IntValue(1)}, &plan.LiteralExpr{Value: datum.TextValue("a")}, &plan.LiteralExpr{Value: datum.IntValue(40)}},
+			{&plan.LiteralExpr{Value: datum.NullValue()}, &plan.LiteralExpr{Value: datum.TextValue("a")}, &plan.LiteralExpr{Value: datum.IntValue(99)}},
+			{&plan.LiteralExpr{Value: datum.IntValue(2)}, &plan.LiteralExpr{Value: datum.TextValue("x")}, &plan.LiteralExpr{Value: datum.IntValue(25)}},
+		},
+	}
+
+	multiKeyWithResidual := &plan.BinaryExpr{
+		Op:   plan.BinaryAnd,
+		Type: datum.TypeBool,
+		Left: &plan.BinaryExpr{
+			Op:   plan.BinaryAnd,
+			Type: datum.TypeBool,
+			Left: &plan.BinaryExpr{
+				Op:    plan.BinaryEq,
+				Left:  &plan.ColumnRefExpr{ColIndex: 3, Type: datum.TypeInt},
+				Right: &plan.ColumnRefExpr{ColIndex: 0, Type: datum.TypeInt},
+				Type:  datum.TypeBool,
+			},
+			Right: &plan.BinaryExpr{
+				Op:    plan.BinaryEq,
+				Left:  &plan.ColumnRefExpr{ColIndex: 1, Type: datum.TypeText},
+				Right: &plan.ColumnRefExpr{ColIndex: 4, Type: datum.TypeText},
+				Type:  datum.TypeBool,
+			},
+		},
+		Right: &plan.BinaryExpr{
+			Op:    plan.BinaryLt,
+			Left:  &plan.ColumnRefExpr{ColIndex: 2, Type: datum.TypeInt},
+			Right: &plan.ColumnRefExpr{ColIndex: 5, Type: datum.TypeInt},
+			Type:  datum.TypeBool,
+		},
+	}
+
+	res, err := exec.Execute(txn, &plan.JoinPlan{
+		Left:      left,
+		Right:     right,
+		Type:      plan.JoinInner,
+		Condition: multiKeyWithResidual,
+		Output:    joinOut,
+	})
+	if err != nil {
+		t.Fatalf("multi-key inner hash join failed: %v", err)
+	}
+	wantInner := []datum.Row{
+		{datum.IntValue(1), datum.TextValue("a"), datum.IntValue(10), datum.IntValue(1), datum.TextValue("a"), datum.IntValue(20)},
+		{datum.IntValue(1), datum.TextValue("a"), datum.IntValue(10), datum.IntValue(1), datum.TextValue("a"), datum.IntValue(40)},
+		{datum.IntValue(1), datum.TextValue("a"), datum.IntValue(30), datum.IntValue(1), datum.TextValue("a"), datum.IntValue(40)},
+	}
+	if !reflect.DeepEqual(res.Rows, wantInner) {
+		t.Fatalf("inner hash join mismatch:\ngot:  %+v\nwant: %+v", res.Rows, wantInner)
+	}
+
+	res, err = exec.Execute(txn, &plan.JoinPlan{
+		Left:      left,
+		Right:     right,
+		Type:      plan.JoinLeft,
+		Condition: multiKeyWithResidual,
+		Output:    joinOut,
+	})
+	if err != nil {
+		t.Fatalf("multi-key left hash join failed: %v", err)
+	}
+	wantLeft := append(append([]datum.Row(nil), wantInner...),
+		datum.Row{datum.NullValue(), datum.TextValue("a"), datum.IntValue(5), datum.NullValue(), datum.NullValue(), datum.NullValue()},
+		datum.Row{datum.IntValue(2), datum.TextValue("b"), datum.IntValue(20), datum.NullValue(), datum.NullValue(), datum.NullValue()},
+	)
+	if !reflect.DeepEqual(res.Rows, wantLeft) {
+		t.Fatalf("left hash join mismatch:\ngot:  %+v\nwant: %+v", res.Rows, wantLeft)
+	}
+
+	mixedRight := &plan.ValuesPlan{
+		Output: plan.OutputSchema{Columns: []plan.OutputColumn{{Name: "rf", Type: datum.TypeFloat}}},
+		Rows: [][]plan.ScalarExpr{
+			{&plan.LiteralExpr{Value: datum.FloatValue(2.0)}},
+		},
+	}
+	mixedOut := plan.OutputSchema{
+		Columns: append(append([]plan.OutputColumn(nil), leftOut.Columns...), mixedRight.Output.Columns...),
+	}
+	res, err = exec.Execute(txn, &plan.JoinPlan{
+		Left:  left,
+		Right: mixedRight,
+		Type:  plan.JoinInner,
+		Condition: &plan.BinaryExpr{
+			Op:    plan.BinaryEq,
+			Left:  &plan.ColumnRefExpr{ColIndex: 0, Type: datum.TypeInt},
+			Right: &plan.ColumnRefExpr{ColIndex: 3, Type: datum.TypeFloat},
+			Type:  datum.TypeBool,
+		},
+		Output: mixedOut,
+	})
+	if err != nil {
+		t.Fatalf("mixed int/float join failed: %v", err)
+	}
+	if len(res.Rows) != 1 || res.Rows[0][0].Int != 2 || res.Rows[0][3].Float != 2.0 {
+		t.Fatalf("unexpected mixed int/float join result: %+v", res.Rows)
+	}
+	if err := txnMgr.Rollback(txn); err != nil {
+		t.Fatalf("Rollback failed: %v", err)
+	}
+
+	txnErr, err := txnMgr.Begin()
+	if err != nil {
+		t.Fatalf("Begin failed: %v", err)
+	}
+	defer txnMgr.Rollback(txnErr)
+	divJoin := &plan.JoinPlan{
+		Left:  left,
+		Right: right,
+		Type:  plan.JoinInner,
+		Condition: &plan.BinaryExpr{
+			Op:   plan.BinaryAnd,
+			Type: datum.TypeBool,
+			Left: &plan.BinaryExpr{
+				Op:    plan.BinaryEq,
+				Left:  &plan.ColumnRefExpr{ColIndex: 0, Type: datum.TypeInt},
+				Right: &plan.ColumnRefExpr{ColIndex: 3, Type: datum.TypeInt},
+				Type:  datum.TypeBool,
+			},
+			Right: &plan.BinaryExpr{
+				Op:   plan.BinaryEq,
+				Type: datum.TypeBool,
+				Left: &plan.BinaryExpr{
+					Op:    plan.BinaryDiv,
+					Left:  &plan.LiteralExpr{Value: datum.IntValue(1)},
+					Right: &plan.LiteralExpr{Value: datum.IntValue(0)},
+					Type:  datum.TypeInt,
+				},
+				Right: &plan.LiteralExpr{Value: datum.IntValue(0)},
+			},
+		},
+		Output: joinOut,
+	}
+	if _, err := exec.Execute(txnErr, divJoin); err == nil {
+		t.Fatal("expected division by zero error in join condition")
+	}
+}
+
+func TestExecutionTopNSortStabilityAndEdgeCases(t *testing.T) {
+	store := accessmvp.NewStore()
+	txnMgr := execution.NewTxnManager(store)
+	exec := execution.NewExecutor(store, txnMgr)
+
+	txn, err := txnMgr.Begin()
+	if err != nil {
+		t.Fatalf("Begin failed: %v", err)
+	}
+	defer txnMgr.Rollback(txn)
+
+	schema := plan.OutputSchema{
+		Columns: []plan.OutputColumn{
+			{Name: "id", Type: datum.TypeInt},
+			{Name: "score", Type: datum.TypeInt},
+		},
+	}
+	rows := [][]plan.ScalarExpr{
+		{&plan.LiteralExpr{Value: datum.IntValue(1)}, &plan.LiteralExpr{Value: datum.NullValue()}},
+		{&plan.LiteralExpr{Value: datum.IntValue(2)}, &plan.LiteralExpr{Value: datum.IntValue(20)}},
+		{&plan.LiteralExpr{Value: datum.IntValue(3)}, &plan.LiteralExpr{Value: datum.IntValue(10)}},
+		{&plan.LiteralExpr{Value: datum.IntValue(4)}, &plan.LiteralExpr{Value: datum.IntValue(20)}},
+		{&plan.LiteralExpr{Value: datum.IntValue(5)}, &plan.LiteralExpr{Value: datum.IntValue(20)}},
+		{&plan.LiteralExpr{Value: datum.IntValue(6)}, &plan.LiteralExpr{Value: datum.IntValue(30)}},
+		{&plan.LiteralExpr{Value: datum.IntValue(7)}, &plan.LiteralExpr{Value: datum.NullValue()}},
+		{&plan.LiteralExpr{Value: datum.IntValue(8)}, &plan.LiteralExpr{Value: datum.IntValue(10)}},
+	}
+	source := &plan.ValuesPlan{Output: schema, Rows: rows}
+
+	for _, desc := range []bool{false, true} {
+		orderBy := []plan.OrderByItem{
+			{Expr: &plan.ColumnRefExpr{ColIndex: 1, Type: datum.TypeInt}, Desc: desc},
+		}
+		fullRes, err := exec.Execute(txn, &plan.SortPlan{Input: source, OrderBy: orderBy})
+		if err != nil {
+			t.Fatalf("full sort failed: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name   string
+			limit  int64
+			offset int64
+			proj   bool
+		}{
+			{name: "limit_3_offset_0", limit: 3, offset: 0},
+			{name: "limit_3_offset_2", limit: 3, offset: 2},
+			{name: "limit_4_offset_3_proj", limit: 4, offset: 3, proj: true},
+			{name: "limit_exceeds_rows", limit: 20, offset: 1},
+			{name: "huge_limit", limit: math.MaxInt64 - 10, offset: 2},
+			{name: "overflow_limit_offset", limit: math.MaxInt64, offset: 2},
+		} {
+			var child plan.QueryPlan = &plan.SortPlan{Input: source, OrderBy: orderBy}
+			if tc.proj {
+				child = &plan.ProjectPlan{
+					Input: child,
+					Exprs: []plan.ScalarExpr{
+						&plan.ColumnRefExpr{ColIndex: 0, Type: datum.TypeInt},
+						&plan.ColumnRefExpr{ColIndex: 1, Type: datum.TypeInt},
+					},
+					Output: schema,
+				}
+			}
+			res, err := exec.Execute(txn, &plan.LimitPlan{
+				Input:  child,
+				Limit:  tc.limit,
+				Offset: tc.offset,
+			})
+			if err != nil {
+				t.Fatalf("desc=%v %s failed: %v", desc, tc.name, err)
+			}
+
+			start := min(int(tc.offset), len(fullRes.Rows))
+			end := len(fullRes.Rows)
+			if tc.limit >= 0 && tc.offset <= math.MaxInt64-tc.limit && int(tc.offset+tc.limit) < end {
+				end = int(tc.offset + tc.limit)
+			}
+			want := fullRes.Rows[start:end]
+			if !reflect.DeepEqual(res.Rows, want) {
+				t.Fatalf("desc=%v %s mismatch:\ngot:  %+v\nwant: %+v", desc, tc.name, res.Rows, want)
+			}
+		}
 	}
 }

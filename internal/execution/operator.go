@@ -1,11 +1,38 @@
 package execution
 
 import (
+	"math"
+
 	"github.com/lainniay/godb/internal/access"
 	"github.com/lainniay/godb/internal/datum"
 	"github.com/lainniay/godb/internal/dberr"
 	"github.com/lainniay/godb/internal/execution/plan"
 )
+
+type rowIdentity struct {
+	tableID access.TableID
+	key     access.RowKey
+}
+
+func (id *rowIdentity) clone() *rowIdentity {
+	if id == nil {
+		return nil
+	}
+	return &rowIdentity{
+		tableID: id.tableID,
+		key:     id.key.Clone(),
+	}
+}
+
+type execRecord struct {
+	row      datum.Row
+	identity *rowIdentity
+}
+
+type operator interface {
+	Next() (execRecord, bool, error)
+	Close() error
+}
 
 type seqScanOperator struct {
 	tableID  access.TableID
@@ -13,28 +40,18 @@ type seqScanOperator struct {
 }
 
 type pointGetOperator struct {
-	record Record
+	record execRecord
 	ready  bool
 }
 
-func (e *executor) BuildOperator(query plan.QueryPlan, ctx *ExecutionContext) (Operator, error) {
-	if ctx == nil || ctx.Access == nil {
-		return nil, dberr.ErrTxnClosed
-	}
-	if err := requireActiveTxn(ctx.Txn); err != nil {
-		return nil, err
-	}
-	return e.buildOperator(query, ctx)
-}
-
-func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (Operator, error) {
+func (e *executor) buildOperator(query plan.QueryPlan, txn access.Txn) (operator, error) {
 	switch p := query.(type) {
 	case *plan.SeqScanPlan:
-		if err := checkTableVersion(ctx, p.TableID, p.SchemaVersion); err != nil {
+		if err := e.checkTableVersion(txn, p.TableID, p.SchemaVersion); err != nil {
 			return nil, err
 		}
 
-		iterator, err := ctx.Access.Scan(ctx.Txn.AccessTxn(), p.TableID)
+		iterator, err := e.store.Scan(txn, p.TableID)
 		if err != nil {
 			return nil, err
 		}
@@ -45,30 +62,28 @@ func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		}, nil
 
 	case *plan.IndexScanPlan:
-		if err := checkTableVersion(ctx, p.TableID, p.SchemaVersion); err != nil {
+		if err := e.checkTableVersion(txn, p.TableID, p.SchemaVersion); err != nil {
 			return nil, err
 		}
 
-		txn := ctx.Txn.AccessTxn()
-
-		iterator, err := ctx.Access.IndexScan(txn, p.TableID, p.IndexID, p.Range)
+		iterator, err := e.store.IndexScan(txn, p.TableID, p.IndexID, p.Range)
 		if err != nil {
 			return nil, err
 		}
 
 		return &indexScanOperator{
-			store:    ctx.Access,
+			store:    e.store,
 			txn:      txn,
 			tableID:  p.TableID,
 			iterator: iterator,
 		}, nil
 
 	case *plan.PointGetPlan:
-		if err := checkTableVersion(ctx, p.TableID, p.SchemaVersion); err != nil {
+		if err := e.checkTableVersion(txn, p.TableID, p.SchemaVersion); err != nil {
 			return nil, err
 		}
 
-		row, found, err := ctx.Access.Get(ctx.Txn.AccessTxn(), p.TableID, p.Key)
+		row, found, err := e.store.Get(txn, p.TableID, p.Key)
 		if err != nil {
 			return nil, err
 		}
@@ -81,7 +96,7 @@ func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		return op, nil
 
 	case *plan.FilterPlan:
-		input, err := e.buildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, txn)
 		if err != nil {
 			return nil, err
 		}
@@ -91,7 +106,7 @@ func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		}, nil
 
 	case *plan.ProjectPlan:
-		input, err := e.buildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, txn)
 		if err != nil {
 			return nil, err
 		}
@@ -106,7 +121,7 @@ func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		}, nil
 
 	case *plan.MaterializePlan:
-		input, err := e.buildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, txn)
 		if err != nil {
 			return nil, err
 		}
@@ -114,7 +129,7 @@ func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		return &materializeOperator{input: input}, nil
 
 	case *plan.SortPlan:
-		input, err := e.buildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, txn)
 		if err != nil {
 			return nil, err
 		}
@@ -125,7 +140,13 @@ func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 		}, nil
 
 	case *plan.LimitPlan:
-		input, err := e.buildOperator(p.Input, ctx)
+		var input operator
+		var err error
+		if p.Limit > 0 && p.Offset >= 0 && p.Offset <= math.MaxInt64-p.Limit {
+			input, err = e.buildTopNInput(p.Input, txn, p.Offset+p.Limit)
+		} else {
+			input, err = e.buildOperator(p.Input, txn)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -142,15 +163,30 @@ func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 			return nil, dberr.ErrUnsupportedOp
 		}
 
-		left, err := e.buildOperator(p.Left, ctx)
+		left, err := e.buildOperator(p.Left, txn)
 		if err != nil {
 			return nil, err
 		}
 
-		right, err := e.buildOperator(p.Right, ctx)
+		right, err := e.buildOperator(p.Right, txn)
 		if err != nil {
 			_ = left.Close()
 			return nil, err
+		}
+
+		leftWidth := len(p.Left.OutputSchema().Columns)
+		rightWidth := len(p.Right.OutputSchema().Columns)
+		if spec, ok := extractHashJoinSpec(p.Condition, leftWidth, rightWidth); ok {
+			return &hashJoinOperator{
+				left:       left,
+				right:      right,
+				joinType:   p.Type,
+				rightWidth: rightWidth,
+				leftKeys:   spec.leftKeys,
+				rightKeys:  spec.rightKeys,
+				keyTypes:   spec.keyTypes,
+				residuals:  spec.residuals,
+			}, nil
 		}
 
 		return &joinOperator{
@@ -158,11 +194,11 @@ func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 			right:      right,
 			joinType:   p.Type,
 			condition:  p.Condition,
-			rightWidth: len(p.Right.OutputSchema().Columns),
+			rightWidth: rightWidth,
 		}, nil
 
 	case *plan.AggregatePlan:
-		input, err := e.buildOperator(p.Input, ctx)
+		input, err := e.buildOperator(p.Input, txn)
 		if err != nil {
 			return nil, err
 		}
@@ -178,8 +214,34 @@ func (e *executor) buildOperator(query plan.QueryPlan, ctx *ExecutionContext) (O
 	}
 }
 
-func checkTableVersion(ctx *ExecutionContext, id access.TableID, expected access.SchemaVersion) error {
-	table, err := ctx.Access.GetTableByID(ctx.Txn.AccessTxn(), id)
+func (e *executor) buildTopNInput(query plan.QueryPlan, txn access.Txn, topN int64) (operator, error) {
+	switch p := query.(type) {
+	case *plan.SortPlan:
+		input, err := e.buildOperator(p.Input, txn)
+		if err != nil {
+			return nil, err
+		}
+		return &sortOperator{
+			input:   input,
+			orderBy: p.OrderBy,
+			topN:    topN,
+		}, nil
+	case *plan.ProjectPlan:
+		input, err := e.buildTopNInput(p.Input, txn, topN)
+		if err != nil {
+			return nil, err
+		}
+		return &projectOperator{
+			input: input,
+			exprs: p.Exprs,
+		}, nil
+	default:
+		return e.buildOperator(query, txn)
+	}
+}
+
+func (e *executor) checkTableVersion(txn access.Txn, id access.TableID, expected access.SchemaVersion) error {
+	table, err := e.store.GetTableByID(txn, id)
 	if err != nil {
 		return err
 	}
@@ -189,14 +251,14 @@ func checkTableVersion(ctx *ExecutionContext, id access.TableID, expected access
 	return nil
 }
 
-func (o *seqScanOperator) Next() (Record, bool, error) {
+func (o *seqScanOperator) Next() (execRecord, bool, error) {
 	if o.iterator == nil {
-		return Record{}, false, nil
+		return execRecord{}, false, nil
 	}
 
 	entry, ok, err := o.iterator.Next()
 	if err != nil || !ok {
-		return Record{}, false, err
+		return execRecord{}, false, err
 	}
 	return tableRecord(o.tableID, entry.Key, entry.Row), true, nil
 }
@@ -210,9 +272,9 @@ func (o *seqScanOperator) Close() error {
 	return iterator.Close()
 }
 
-func (o *pointGetOperator) Next() (Record, bool, error) {
+func (o *pointGetOperator) Next() (execRecord, bool, error) {
 	if !o.ready {
-		return Record{}, false, nil
+		return execRecord{}, false, nil
 	}
 
 	o.ready = false
@@ -221,39 +283,39 @@ func (o *pointGetOperator) Next() (Record, bool, error) {
 
 func (o *pointGetOperator) Close() error {
 	o.ready = false
-	o.record = Record{}
+	o.record = execRecord{}
 	return nil
 }
 
-func tableRecord(tableID access.TableID, key access.RowKey, row datum.Row) Record {
-	return Record{
-		Row: row,
-		Identity: &RowIdentity{
-			TableID: tableID,
-			Key:     key.Clone(),
+func tableRecord(tableID access.TableID, key access.RowKey, row datum.Row) execRecord {
+	return execRecord{
+		row: row,
+		identity: &rowIdentity{
+			tableID: tableID,
+			key:     key.Clone(),
 		},
 	}
 }
 
 type filterOperator struct {
-	input     Operator
+	input     operator
 	predicate plan.ScalarExpr
 }
 
-func (o *filterOperator) Next() (Record, bool, error) {
+func (o *filterOperator) Next() (execRecord, bool, error) {
 	for {
 		record, ok, err := o.input.Next()
 		if err != nil || !ok {
-			return Record{}, false, err
+			return execRecord{}, false, err
 		}
 
-		value, err := evalScalar(o.predicate, record.Row)
+		value, err := evalScalar(o.predicate, record.row)
 		if err != nil {
-			return Record{}, false, err
+			return execRecord{}, false, err
 		}
 		match, err := value.AsTriBool()
 		if err != nil {
-			return Record{}, false, err
+			return execRecord{}, false, err
 		}
 		if match == datum.TriTrue {
 			return record, true, nil
@@ -267,23 +329,23 @@ func (o *filterOperator) Close() error {
 }
 
 type projectOperator struct {
-	input Operator
+	input operator
 	exprs []plan.ScalarExpr
 }
 
-func (o *projectOperator) Next() (Record, bool, error) {
+func (o *projectOperator) Next() (execRecord, bool, error) {
 	record, ok, err := o.input.Next()
 	if err != nil || !ok {
-		return Record{}, false, err
+		return execRecord{}, false, err
 	}
 
-	row, err := evalRow(o.exprs, record.Row)
+	row, err := evalRow(o.exprs, record.row)
 	if err != nil {
-		return Record{}, false, err
+		return execRecord{}, false, err
 	}
 
 	// 投影保留行身份，以便后续写入仍能定位原始记录
-	record.Row = row
+	record.row = row
 	return record, true, nil
 }
 
@@ -296,19 +358,19 @@ type valuesOperator struct {
 	pos  int
 }
 
-func (o *valuesOperator) Next() (Record, bool, error) {
+func (o *valuesOperator) Next() (execRecord, bool, error) {
 	if o.pos >= len(o.rows) {
-		return Record{}, false, nil
+		return execRecord{}, false, nil
 	}
 
 	row, err := evalRow(o.rows[o.pos], nil)
 	if err != nil {
-		return Record{}, false, err
+		return execRecord{}, false, err
 	}
 	o.pos++
 
-	return Record{
-		Row: row,
+	return execRecord{
+		row: row,
 	}, true, nil
 }
 
