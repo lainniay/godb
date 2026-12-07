@@ -2,6 +2,7 @@ package interpreter
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/lainniay/godb/internal/access"
 	"github.com/lainniay/godb/internal/datum"
@@ -15,7 +16,7 @@ type indexConstraint struct {
 	value  datum.Value
 }
 
-// indexedInput 优先使用等值索引，否则选择安全的单列范围并保留原过滤器
+// indexedInput 优先选择完整等值索引键，再选择单列范围交集并保留原过滤器
 func indexedInput(scan *plan.SeqScanPlan, predicate plan.ScalarExpr, catalog access.CatalogView) (plan.QueryPlan, error) {
 	table, err := catalog.GetTableByID(scan.TableID)
 	if err != nil {
@@ -25,28 +26,17 @@ func indexedInput(scan *plan.SeqScanPlan, predicate plan.ScalarExpr, catalog acc
 		return nil, fmt.Errorf("table %d changed before optimization: %w", table.ID, dberr.ErrSchemaConflict)
 	}
 	constraints := collectIndexConstraints(predicate)
-	for _, equality := range []bool{true, false} {
-		for _, constraint := range constraints {
-			if (constraint.op == plan.BinaryEq) != equality || constraint.column < 0 || constraint.column >= len(table.Columns) {
-				continue
-			}
-			column := table.Columns[constraint.column]
-			if constraint.value.Type != column.Type || constraint.column >= len(scan.Output.Columns) || scan.Output.Columns[constraint.column].Name != column.Name {
-				continue
-			}
-			for _, index := range table.Indexes {
-				if len(index.ColumnIDs) != 1 || index.ColumnIDs[0] != column.ID {
-					continue
-				}
-				if equality && !index.Capabilities.EqualityLookup || !equality && !index.Capabilities.RangeScan {
-					continue
-				}
-				return &plan.IndexScanPlan{
-					TableID: scan.TableID, SchemaVersion: scan.SchemaVersion,
-					IndexID: index.ID, Range: constraintRange(constraint), Output: scan.Output,
-				}, nil
-			}
+	var selected *plan.IndexScanPlan
+	best := 0
+	for _, index := range table.Indexes {
+		keyRange, score := indexRange(index, constraints, table, scan)
+		if score > best {
+			best = score
+			selected = &plan.IndexScanPlan{TableID: scan.TableID, SchemaVersion: scan.SchemaVersion, IndexID: index.ID, Range: keyRange, Output: scan.Output}
 		}
+	}
+	if selected != nil {
+		return selected, nil
 	}
 	return scan, nil
 }
@@ -85,23 +75,8 @@ func collectIndexConstraints(expr plan.ScalarExpr) []indexConstraint {
 	if !columnOK || !literalOK || literal.Value.IsNull() {
 		return nil
 	}
-	return []indexConstraint{{column: column.ColIndex, op: op, value: literal.Value}}
-}
-
-// constraintRange 将单个比较条件转换为保留开闭边界的逻辑键范围
-func constraintRange(constraint indexConstraint) access.KeyRange {
-	keyRange := access.UnboundedRange()
-	switch constraint.op {
-	case plan.BinaryEq:
-		return access.PointRange(constraint.value)
-	case plan.BinaryGt:
-		keyRange.Start = access.ExclusiveBound(constraint.value)
-	case plan.BinaryGte:
-		keyRange.Start = access.InclusiveBound(constraint.value)
-	case plan.BinaryLt:
-		keyRange.End = access.ExclusiveBound(constraint.value)
-	case plan.BinaryLte:
-		keyRange.End = access.InclusiveBound(constraint.value)
+	if literal.Value.Type == datum.TypeFloat && (math.IsNaN(literal.Value.Float) || math.IsInf(literal.Value.Float, 0)) {
+		return nil
 	}
-	return keyRange
+	return []indexConstraint{{column: column.ColIndex, op: op, value: literal.Value}}
 }
