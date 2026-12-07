@@ -93,9 +93,9 @@ func TestSQLQueryAnalytics(t *testing.T) {
 
 	plan := runCLI(t, dir, "", path, "-c", ".explain "+rangeQuery)
 	cliOK(t, plan)
-	if !strings.Contains(plan.out, "IndexScan(") {
-		assertContains(t, plan.out, "Filter(", "SeqScan(")
-		t.Log("range query chose a filtered sequential scan")
+	assertContains(t, plan.out, "IndexScan(")
+	if strings.Contains(plan.out, "Sort(") {
+		t.Fatalf("expected OrderedScan to eliminate SortPlan:\n%s", plan.out)
 	}
 	sqlOutput(t, runCLI(t, dir, "", path, "-mode", "csv", "-c", rangeQuery), wantRange)
 
