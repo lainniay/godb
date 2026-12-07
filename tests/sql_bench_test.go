@@ -1,20 +1,24 @@
-package e2e
+package e2e_test
 
 import (
 	"fmt"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/lainniay/godb/internal/access"
 	accesspaged "github.com/lainniay/godb/internal/access/paged"
 	"github.com/lainniay/godb/internal/datum"
 	"github.com/lainniay/godb/internal/execution"
 	"github.com/lainniay/godb/internal/execution/plan"
 	"github.com/lainniay/godb/internal/interpreter"
+	"github.com/lainniay/godb/internal/physical"
 )
 
-func setupBenchDB(b *testing.B, rows int) (execution.TxnManager, execution.Executor, interpreter.Interpreter, interpreter.Optimizer) {
+func setupBenchDB(b *testing.B, rows int, opts physical.Options) (*accesspaged.Store, execution.TxnManager, execution.Executor, interpreter.Interpreter, interpreter.Optimizer) {
 	b.Helper()
-	store, err := accesspaged.CreateStore(filepath.Join(b.TempDir(), "bench.db"))
+	store, err := accesspaged.CreateStoreWithOptions(filepath.Join(b.TempDir(), "bench.db"), opts)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -77,7 +81,7 @@ func setupBenchDB(b *testing.B, rows int) (execution.TxnManager, execution.Execu
 	if err := mgr.Commit(txn); err != nil {
 		b.Fatal(err)
 	}
-	return mgr, exec, comp, opt
+	return store, mgr, exec, comp, opt
 }
 
 func benchSQLQuery(b *testing.B, mgr execution.TxnManager, exec execution.Executor, comp interpreter.Interpreter, opt interpreter.Optimizer, sql string, optimize bool) {
@@ -109,13 +113,13 @@ func benchSQLQuery(b *testing.B, mgr execution.TxnManager, exec execution.Execut
 }
 
 func BenchmarkSQLHashJoin(b *testing.B) {
-	mgr, exec, comp, opt := setupBenchDB(b, 2000)
+	_, mgr, exec, comp, opt := setupBenchDB(b, 2000, physical.Options{})
 	sql := "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id"
 	benchSQLQuery(b, mgr, exec, comp, opt, sql, true)
 }
 
 func BenchmarkSQLTopNSort(b *testing.B) {
-	mgr, exec, comp, opt := setupBenchDB(b, 5000)
+	_, mgr, exec, comp, opt := setupBenchDB(b, 5000, physical.Options{})
 	b.Run("TopN_Limit10", func(b *testing.B) {
 		benchSQLQuery(b, mgr, exec, comp, opt, "SELECT id, score FROM users ORDER BY score DESC LIMIT 10 OFFSET 5", true)
 	})
@@ -125,7 +129,7 @@ func BenchmarkSQLTopNSort(b *testing.B) {
 }
 
 func BenchmarkSQLOrderedIndexLimit(b *testing.B) {
-	mgr, exec, comp, opt := setupBenchDB(b, 5000)
+	_, mgr, exec, comp, opt := setupBenchDB(b, 5000, physical.Options{})
 	sql := "SELECT id, score FROM users ORDER BY score LIMIT 10"
 	b.Run("Optimized_OrderedIndex", func(b *testing.B) {
 		benchSQLQuery(b, mgr, exec, comp, opt, sql, true)
@@ -136,12 +140,140 @@ func BenchmarkSQLOrderedIndexLimit(b *testing.B) {
 }
 
 func BenchmarkSQLCompositePrefixRangeOrder(b *testing.B) {
-	mgr, exec, comp, opt := setupBenchDB(b, 5000)
-	sql := fmt.Sprintf("SELECT id, score FROM users WHERE group_id = 7 AND score >= 1000 AND score <= 3000 ORDER BY score")
+	_, mgr, exec, comp, opt := setupBenchDB(b, 5000, physical.Options{})
+	sql := "SELECT id, score FROM users WHERE group_id = 7 AND score >= 1000 AND score <= 3000 ORDER BY score"
 	b.Run("Optimized_CompositeIndexNoSort", func(b *testing.B) {
 		benchSQLQuery(b, mgr, exec, comp, opt, sql, true)
 	})
 	b.Run("Unoptimized_SeqScanFilterSort", func(b *testing.B) {
 		benchSQLQuery(b, mgr, exec, comp, opt, sql, false)
+	})
+}
+
+func BenchmarkSQLParallelSWMRReads(b *testing.B) {
+	store, mgr, exec, comp, opt := setupBenchDB(b, 5000, physical.Options{
+		BufferPoolPages:       1024,
+		BufferPoolShards:      16,
+		DisableAutoCheckpoint: true,
+	})
+
+	seedTxn, err := mgr.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	plans := make([]plan.Plan, 50)
+	for g := range 50 {
+		sql := fmt.Sprintf("SELECT id, score FROM users WHERE group_id = %d AND score >= 500 AND score <= 2500 ORDER BY score LIMIT 10", g)
+		stmt, err := comp.Compile(sql, seedTxn.CatalogView())
+		if err != nil {
+			b.Fatal(err)
+		}
+		p, err := opt.Optimize(stmt.(plan.Plan), seedTxn.CatalogView())
+		if err != nil {
+			b.Fatal(err)
+		}
+		plans[g] = p
+	}
+	if err := mgr.Rollback(seedTxn); err != nil {
+		b.Fatal(err)
+	}
+
+	// 预热 Buffer Pool 后在多核 Goroutine 上测试 SWMR 无锁并发读吞吐
+	for g := range 50 {
+		txn, err := mgr.Begin()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := exec.Execute(txn, plans[g]); err != nil {
+			b.Fatal(err)
+		}
+		_ = mgr.Rollback(txn)
+	}
+
+	before := store.Stats()
+	var counter atomic.Uint64
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			g := int(counter.Add(1) % 50)
+			txn, err := mgr.Begin()
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			if _, err := exec.Execute(txn, plans[g]); err != nil {
+				_ = mgr.Rollback(txn)
+				b.Error(err)
+				return
+			}
+			_ = mgr.Rollback(txn)
+		}
+	})
+	b.StopTimer()
+	after := store.Stats()
+	hits := after.Hits - before.Hits
+	misses := after.Misses - before.Misses
+	if hits+misses > 0 {
+		b.ReportMetric(100*float64(hits)/float64(hits+misses), "hit%")
+	}
+}
+
+func BenchmarkSQLGroupCommitThroughput(b *testing.B) {
+	runCase := func(b *testing.B, parallel bool, delay time.Duration) {
+		store, _, _, _, _ := setupBenchDB(b, 0, physical.Options{
+			GroupCommitDelay:      delay,
+			GroupCommitMaxBatch:   64,
+			DisableAutoCheckpoint: true,
+		})
+		var nextID atomic.Int64
+
+		execInsert := func() error {
+			id := nextID.Add(1)
+			return store.Batch(func(tx access.Txn) error {
+				tbl, err := store.GetTableByName(tx, "users")
+				if err != nil {
+					return err
+				}
+				_, err = store.Insert(tx, tbl.ID, datum.Row{
+					datum.IntValue(id),
+					datum.IntValue(id % 50),
+					datum.IntValue((id * 31) % 5000),
+				})
+				return err
+			})
+		}
+
+		before := store.Stats()
+		b.ResetTimer()
+		if parallel {
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if err := execInsert(); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		} else {
+			for i := 0; i < b.N; i++ {
+				if err := execInsert(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+		b.StopTimer()
+		after := store.Stats()
+		commits := after.FlushedCommits - before.FlushedCommits
+		batches := after.FlushBatches - before.FlushBatches
+		if batches > 0 {
+			b.ReportMetric(float64(commits)/float64(batches), "commits/flush")
+		}
+	}
+
+	b.Run("Serial_NoCoalesce", func(b *testing.B) {
+		runCase(b, false, 0)
+	})
+	b.Run("Parallel_GroupCommit_1ms", func(b *testing.B) {
+		runCase(b, true, time.Millisecond)
 	})
 }
