@@ -75,7 +75,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) (err
 		Logger:   logger,
 		NewSession: func() *session.Session {
 			manager := execution.NewTxnManager(store)
-			return instance.NewSession(interpreter.NewInterpreter(), nil, manager, execution.NewExecutor(store, manager))
+			return instance.NewSession(interpreter.NewInterpreter(), interpreter.NewOptimizer(), manager, execution.NewExecutor(store, manager))
 		},
 	}
 	return server.Serve(ctx, listener)

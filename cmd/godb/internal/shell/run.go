@@ -310,7 +310,7 @@ func run(ctx context.Context, args []string, terminal bool, stdin io.Reader, std
 	interp := interpreter.NewInterpreter()
 	txnMgr := execution.NewTxnManager(store)
 	exec := execution.NewExecutor(store, txnMgr)
-	sess := session.New(store, interp, nil, txnMgr, exec, hooks, logger.With("component", "session"))
+	sess := session.New(store, interp, interpreter.NewOptimizer(), txnMgr, exec, hooks, logger.With("component", "session"))
 	defer func() {
 		err = errors.Join(err, sess.Shutdown())
 	}()
