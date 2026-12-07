@@ -7,37 +7,31 @@ import (
 )
 
 func (e *executor) executeMutation(txn TxnContext, mutation plan.MutationPlan) (*ExecResult, error) {
-	ctx := &ExecutionContext{
-		Txn:    txn,
-		Access: e.store,
-	}
-
-	if err := checkTableVersion(ctx, mutation.TargetTableID(), mutation.TargetSchemaVersion()); err != nil {
+	accessTxn := txn.AccessTxn()
+	if err := e.checkTableVersion(accessTxn, mutation.TargetTableID(), mutation.TargetSchemaVersion()); err != nil {
 		return nil, err
 	}
 
-	accessTxn := txn.AccessTxn()
-
 	switch p := mutation.(type) {
 	case *plan.InsertPlan:
-		return e.writeMutationRows(ctx, p.Input, func(record Record) error {
-			_, err := ctx.Access.Insert(accessTxn, p.TableID, record.Row)
+		return e.writeMutationRows(accessTxn, p.Input, func(record execRecord) error {
+			_, err := e.store.Insert(accessTxn, p.TableID, record.row)
 			return err
 		})
 
 	case *plan.UpdatePlan:
-		return e.writeMutationRows(ctx, p.Input, func(record Record) error {
-			return updateMutationRecord(ctx.Access, accessTxn, p, record)
+		return e.writeMutationRows(accessTxn, p.Input, func(record execRecord) error {
+			return updateMutationRecord(e.store, accessTxn, p, record)
 		})
 
 	case *plan.DeletePlan:
-		return e.writeMutationRows(ctx, p.Input, func(record Record) error {
-			key, err := mutationRowKey(p.TableID, record.Identity)
+		return e.writeMutationRows(accessTxn, p.Input, func(record execRecord) error {
+			key, err := mutationRowKey(p.TableID, record.identity)
 			if err != nil {
 				return err
 			}
 
-			return ctx.Access.Delete(accessTxn, p.TableID, key)
+			return e.store.Delete(accessTxn, p.TableID, key)
 		})
 
 	default:
@@ -46,11 +40,11 @@ func (e *executor) executeMutation(txn TxnContext, mutation plan.MutationPlan) (
 }
 
 func (e *executor) writeMutationRows(
-	ctx *ExecutionContext,
+	txn access.Txn,
 	query plan.QueryPlan,
-	write func(Record) error,
+	write func(execRecord) error,
 ) (*ExecResult, error) {
-	input, err := e.buildOperator(query, ctx)
+	input, err := e.buildOperator(query, txn)
 	if err != nil {
 		return nil, err
 	}
@@ -84,17 +78,17 @@ func updateMutationRecord(
 	store access.DataAccess,
 	txn access.Txn,
 	p *plan.UpdatePlan,
-	record Record,
+	record execRecord,
 ) error {
-	key, err := mutationRowKey(p.TableID, record.Identity)
+	key, err := mutationRowKey(p.TableID, record.identity)
 	if err != nil {
 		return err
 	}
 
-	newRow := record.Row.Clone()
+	newRow := record.row.Clone()
 	for _, assignment := range p.Assignments {
 		// 每个 SET 表达式都读取更新前的行，以免读到同一语句写入的新值
-		value, err := evalScalar(assignment.Expr, record.Row)
+		value, err := evalScalar(assignment.Expr, record.row)
 		if err != nil {
 			return err
 		}
@@ -105,10 +99,10 @@ func updateMutationRecord(
 	return store.Update(txn, p.TableID, key, newRow)
 }
 
-func mutationRowKey(tableID access.TableID, identity *RowIdentity) (access.RowKey, error) {
+func mutationRowKey(tableID access.TableID, identity *rowIdentity) (access.RowKey, error) {
 	// 行键只在表内唯一，写入前必须确认行身份属于目标表
-	if identity == nil || identity.TableID != tableID {
+	if identity == nil || identity.tableID != tableID {
 		return nil, dberr.ErrRowNotFound
 	}
-	return identity.Key, nil
+	return identity.key, nil
 }

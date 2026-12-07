@@ -1,15 +1,15 @@
 package execution
 
 type limitOperator struct {
-	input           Operator
+	input           operator
 	remainingOffset int64
 	remainingLimit  int64
 	hasLimit        bool
 }
 
-func (o *limitOperator) Next() (Record, bool, error) {
+func (o *limitOperator) Next() (execRecord, bool, error) {
 	if o.input == nil || (o.hasLimit && o.remainingLimit <= 0) {
-		return Record{}, false, nil
+		return execRecord{}, false, nil
 	}
 
 	for o.remainingOffset > 0 {
@@ -17,7 +17,7 @@ func (o *limitOperator) Next() (Record, bool, error) {
 		if err != nil || !ok {
 			o.hasLimit = true
 			o.remainingLimit = 0
-			return Record{}, false, err
+			return execRecord{}, false, err
 		}
 
 		o.remainingOffset--
@@ -27,7 +27,7 @@ func (o *limitOperator) Next() (Record, bool, error) {
 	if err != nil || !ok {
 		o.hasLimit = true
 		o.remainingLimit = 0
-		return Record{}, false, err
+		return execRecord{}, false, err
 	}
 
 	if o.hasLimit {

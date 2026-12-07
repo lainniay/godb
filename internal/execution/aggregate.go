@@ -11,27 +11,27 @@ type aggregateGroup struct {
 }
 
 type aggregateOperator struct {
-	input      Operator
+	input      operator
 	groupBy    []plan.ScalarExpr
 	aggregates []plan.AggregateExpr
 	rows       []datum.Row
 	pos        int
 }
 
-func (o *aggregateOperator) Next() (Record, bool, error) {
+func (o *aggregateOperator) Next() (execRecord, bool, error) {
 	if o.input != nil {
 		if err := o.load(); err != nil {
-			return Record{}, false, err
+			return execRecord{}, false, err
 		}
 	}
 
 	if o.pos >= len(o.rows) {
-		return Record{}, false, nil
+		return execRecord{}, false, nil
 	}
 
 	row := o.rows[o.pos]
 	o.pos++
-	return Record{Row: row}, true, nil
+	return execRecord{row: row}, true, nil
 }
 
 func (o *aggregateOperator) load() error {
@@ -60,7 +60,7 @@ func (o *aggregateOperator) load() error {
 			break
 		}
 
-		values, err := evalRow(o.groupBy, record.Row)
+		values, err := evalRow(o.groupBy, record.row)
 		if err != nil {
 			_ = input.Close()
 			return err
@@ -78,7 +78,7 @@ func (o *aggregateOperator) load() error {
 		}
 
 		for index, expr := range o.aggregates {
-			if err := group.states[index].add(expr, record.Row); err != nil {
+			if err := group.states[index].add(expr, record.row); err != nil {
 				_ = input.Close()
 				return err
 			}
